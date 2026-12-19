@@ -354,10 +354,33 @@ static int marquee_max_start(void) {
     return g_marquee_words - MARQUEE_WIN_WORDS;
 }
 
+/* Readable marquee pacing. One scroll step is one character cell (6 buffer
+ * words = 12 screen px). The marquee ping-pongs: it scrolls to the end, holds
+ * so the tail is readable, scrolls back, holds at the start. A key press is
+ * checked every step and breaks out immediately. */
+#define MARQUEE_STEP_WORDS 6       /* one character cell per step */
+#define MARQUEE_STEP_MS 110        /* ~9 steps/s: readable, not a smear */
+#define MARQUEE_HOLD_STEPS 8       /* pause ~0.9s at each end */
+
+/* Poll the nonblocking key fd once. Returns the action or ACT_NONE. */
+static enum action poll_key(int keys) {
+    if (keys < 0) return ACT_NONE;
+    unsigned code; int value;
+    if (disc_hw_keys_read(keys, &code, &value) == 1 && value == 1) {
+        switch (disc_hw_key_from_code(code)) {
+            case DISC_KEY_PLAY:        return ACT_PLAY;
+            case DISC_KEY_VOLUME_UP:   return ACT_VOL_UP;
+            case DISC_KEY_VOLUME_DOWN: return ACT_VOL_DOWN;
+            default: break;
+        }
+    }
+    return ACT_NONE;
+}
+
 /* Cycle through the detected squashfs candidates with +vol (next) and -vol
  * (prev); play confirms the highlighted one and returns its full path in
- * out. Long names scroll as a marquee while the user waits. Returns 0 on
- * selection, 1 if the screen died. */
+ * out. Long names scroll as a readable ping-pong marquee while the user
+ * waits. Returns 0 on selection, 1 if the screen died. */
 static int pick_image(char *out, size_t out_len) {
     int idx = 0;
     int start = 0;                 /* current marquee scroll offset (words) */
@@ -366,30 +389,31 @@ static int pick_image(char *out, size_t out_len) {
     for (;;) {
         select_frame(idx, g_ncand, start);
         if (screen_show(1)) return 1;
-        /* Poll the nonblocking key fd while advancing the marquee. Each loop
-         * advances the scroll a couple of words and re-shows, pausing briefly;
-         * a key press breaks out immediately. */
         int keys = disc_hw_keys_open();
         enum action act = ACT_NONE;
-        for (int tick = 0; tick < 600 && act == ACT_NONE; ++tick) {
-            if (maxstart > 0) {
-                start += 2;                 /* scroll speed: 2 words per frame */
-                if (start > maxstart) start = 0; /* loop the marquee */
+        if (maxstart > 0) {
+            /* Animate the marquee: ping-pong, one cell per step, holding at
+             * each end. Re-show every step; a key press ends the animation. */
+            int dir = 1, hold = 0;
+            while (act == ACT_NONE) {
+                if (hold > 0) {
+                    hold--;
+                } else {
+                    start += dir * MARQUEE_STEP_WORDS;
+                    if (start >= maxstart) { start = maxstart; dir = -1; hold = MARQUEE_HOLD_STEPS; }
+                    else if (start <= 0)    { start = 0;        dir = 1;  hold = MARQUEE_HOLD_STEPS; }
+                }
                 select_frame(idx, g_ncand, start);
                 if (screen_show(1)) { close(keys); return 1; }
+                act = poll_key(keys);
+                if (act == ACT_NONE) usleep(MARQUEE_STEP_MS * 1000);
             }
-            if (keys >= 0) {
-                unsigned code; int value;
-                if (disc_hw_keys_read(keys, &code, &value) == 1 && value == 1) {
-                    switch (disc_hw_key_from_code(code)) {
-                        case DISC_KEY_PLAY:        act = ACT_PLAY;     break;
-                        case DISC_KEY_VOLUME_UP:   act = ACT_VOL_UP;   break;
-                        case DISC_KEY_VOLUME_DOWN: act = ACT_VOL_DOWN; break;
-                        default: break;
-                    }
-                }
+        } else {
+            /* Name fits: static screen, just wait for a key up to ~30s. */
+            for (int tick = 0; tick < 600 && act == ACT_NONE; ++tick) {
+                act = poll_key(keys);
+                if (act == ACT_NONE) usleep(50000);
             }
-            if (act == ACT_NONE) usleep(30000); /* ~30ms between frames */
         }
         if (keys >= 0) close(keys);
         if (act == ACT_PLAY) {
@@ -399,7 +423,7 @@ static int pick_image(char *out, size_t out_len) {
         }
         if (act == ACT_VOL_UP)   { idx = (idx + 1) % g_ncand; start = 0; build_marquee(idx); maxstart = marquee_max_start(); }
         else if (act == ACT_VOL_DOWN) { idx = (idx - 1 + g_ncand) % g_ncand; start = 0; build_marquee(idx); maxstart = marquee_max_start(); }
-        /* no key (timeout): loop continues, marquee keeps scrolling */
+        /* timeout with no key: loop re-shows and keeps animating */
     }
 }
 
