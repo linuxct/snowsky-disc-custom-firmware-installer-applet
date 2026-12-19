@@ -46,6 +46,9 @@ recovery/recovery-ui: recovery/recovery-ui.c $(SDK)/display.c $(SDK)/include/dis
 $(APP)/$(RECOVERY): recovery/recovery-rootfs.squashfs recovery/recovery-ui | $(APP)
 	cp recovery/recovery-rootfs.squashfs $@
 
+$(APP)/icon.png: icon.png | $(APP)
+	cp icon.png $@
+
 $(NAME).zip: $(APP)/$(NAME) $(APP)/$(RECOVERY) app.json $(APP)/icon.png
 	cp app.json $(APP)/
 	rm -f $@
