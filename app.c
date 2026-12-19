@@ -20,6 +20,10 @@
 #define INPUT "update.zip"
 #define ROOTFS "rootfs.squashfs"
 #define RECOVERY_IMG "recovery-rootfs.squashfs"
+/* The app folder on the card (this zip extracts to this name). Used to build
+ * a card-relative path for files selected inside the app folder, which the
+ * recovery resolves against its own /tmp/sdcard mount. */
+#define APP_FOLDER "disc-custom-firmware-installer"
 #define PRODUCT "SNOWSKY_DISC"
 #define VERSION_FILE "/etc/product_version/version.in"
 /* Partition capacities from the device NAND table: MainOS rootfs 128 MiB,
@@ -358,9 +362,70 @@ static const char *recovery_path(char *out, size_t out_len) {
     return "Missing recovery-rootfs.squashfs";
 }
 
+/* Build a CARD-RELATIVE path for the selected image and write it to the card
+ * so the recovery flashes exactly this file. The absolute path differs between
+ * MainOS and recovery: the SD card may be mounted at a different location (or
+ * a symlink) in each OS, and the app's cwd is the app folder, not a fixed
+ * path. A card-RELATIVE path is the only one valid in both, because recovery
+ * mounts the card at /tmp/sdcard and resolves the selection as
+ * /tmp/sdcard/<relpath>.
+ *
+ * To be robust against the card being mounted elsewhere or via a symlink in
+ * MainOS, we resolve BOTH the selected file and the card root with realpath()
+ * and compute the relative path between the two canonical paths. This works
+ * whether the file is at the card root or inside the app folder, and does not
+ * assume the MainOS mount point equals the recovery one.
+ *
+ * Returns 0 on success, non-zero if the path could not be made card-relative. */
+static int write_selection(const char *rootfs) {
+    char realfile[280], realcard[280], relbuf[280];
+    /* Canonical absolute path of the selected image in THIS (MainOS) view. */
+    if (!realpath(rootfs, realfile)) {
+        dlog("selection: realpath(%s) failed: %s", rootfs, strerror(errno));
+        return 1;
+    }
+    /* Canonical absolute path of the card root in THIS view. If /tmp/sdcard is
+     * not resolvable, fall back to the literal CARD so we still try. */
+    if (!realpath(CARD, realcard)) snprintf(realcard, sizeof realcard, "%s", CARD);
+    dlog("selection: realfile='%s' realcard='%s'", realfile, realcard);
+
+    const char *rel;
+    size_t clen = strlen(realcard);
+    if (!strncmp(realfile, realcard, clen) && realfile[clen] == '/') {
+        /* The file is under the card root: strip the card prefix. */
+        rel = realfile + clen + 1;
+    } else {
+        /* The file is NOT under the canonical card root (e.g. the app folder is
+         * a different mount). Map it to the app folder on the card by name. */
+        const char *base = strrchr(realfile, '/');
+        base = base ? base + 1 : realfile;
+        snprintf(relbuf, sizeof relbuf, "%s/%s", APP_FOLDER, base);
+        rel = relbuf;
+    }
+    while (*rel == '/') rel++;
+    if (!*rel || !strcmp(rel, "..") || !strncmp(rel, "../", 3)) {
+        dlog("selection: refusing unsafe relpath '%s'", rel);
+        return 1;
+    }
+    /* Write the selection file to the CARD ROOT (the canonical realcard we
+     * resolved above), NOT to a hardcoded /tmp/sdcard path. The card is the
+     * only filesystem shared between MainOS and recovery, so writing to the
+     * real card root guarantees the recovery (which mounts the card at
+     * /tmp/sdcard) finds it, even if MainOS mounts the card elsewhere. */
+    char selfile[300];
+    snprintf(selfile, sizeof selfile, "%s/%s", realcard, "install-file-selection.txt");
+    FILE *f = fopen(selfile, "w");
+    if (!f) { dlog("selection: cannot open %s: %s", selfile, strerror(errno)); return 1; }
+    fprintf(f, "%s\n", rel);
+    fclose(f);
+    sync();
+    dlog("selection: wrote card-relative path '%s' to %s", rel, selfile);
+    return 0;
+}
+
 /* Validate both images before any write, then show the warning and install:
  * flash the custom recovery to the recovery partition, flip the boot flag to
- * recovery, and reboot. The custom recovery then flashes rootfs.squashfs to
+ * recovery, and reboot. The custom recovery then flashes the selected image to
  * MainOS offline. */
 static int custom_install(const char *rootfs, int preview) {
     char recpath[128], rdigest[21], mdigest[21];
@@ -444,6 +509,12 @@ static int custom_install(const char *rootfs, int preview) {
         dlog("custom_install: flash_and_boot start");
         reason = flash_and_boot(recpath, "rootfs2", FLAG_RECOVERY);
         if (reason) { dlog("custom_install: flash failed: %s", reason); return stop(reason); }
+        /* Record WHICH image the user selected, as a card-relative path, so the
+         * recovery flashes this exact file and not a hardcoded rootfs.squashfs.
+         * The absolute path differs between MainOS and recovery; the card is
+         * the only shared filesystem, so the path must be card-relative. */
+        if (write_selection(rootfs))
+            dlog("custom_install: WARNING could not write selection file");
         dlog("custom_install: flash done, rebooting");
         sync();
         frame("Rebooting", "Booting custom recovery", "It will flash MainOS", "from the SD card", "Keep card inserted");

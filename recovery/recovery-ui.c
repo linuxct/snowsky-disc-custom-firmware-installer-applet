@@ -33,7 +33,13 @@
 #include "../../snowsky-disc-sdk/include/display.h"
 
 #define CARD      "/tmp/sdcard"
+/* Default image if no selection file is present (backwards compatibility with
+ * older applets that did not write one). */
 #define IMG       CARD "/rootfs.squashfs"
+/* The MainOS app writes the user's selected image here as a CARD-RELATIVE path
+ * before rebooting into recovery. We resolve it against our own /tmp/sdcard
+ * mount, because the absolute path differs between MainOS and recovery. */
+#define SELECTION CARD "/install-file-selection.txt"
 /* Logs live on the SD card so they survive the flash and reboot (tmpfs does
  * not). Written throughout the whole process; flushed after every line. */
 #define LOG       CARD "/disc-recovery.log"
@@ -43,6 +49,11 @@
 
 enum { WHITE = 0xf3f7fa, MUTED = 0x98b2ca, GREEN = 0x6eebbd, AMBER = 0xffc674,
        RED = 0xff6b6b, DARK_BLINK = 0x101927 };
+
+/* The image to flash, resolved at runtime. Defaults to the legacy
+ * rootfs.squashfs; overridden by the MainOS app's selection file so the
+ * recovery flashes exactly the file the user picked. */
+static char img_path[280] = IMG;
 
 static FILE *logf;
 static void logline(const char *fmt, ...) {
@@ -151,7 +162,13 @@ static void stop_watchdog(pid_t pid) {
 }
 
 /* Locate and mount the SD card. Tries the known block nodes first, then any
- * /dev/sd* partition, mirroring the stock discovery order. */
+ * /dev/sd* partition, mirroring the stock discovery order. The card is
+ * considered mounted once the MainOS selection file OR the legacy default
+ * image is present, so a user-selected image is found even when
+ * rootfs.squashfs does not exist. */
+static int card_ready(void) {
+    return access(SELECTION, F_OK) == 0 || access(IMG, F_OK) == 0;
+}
 static int mount_sdcard(void) {
     mkdir(CARD, 0755);
     const char *try[] = { "/dev/mmcblk0p1", "/dev/sda1", NULL };
@@ -160,7 +177,7 @@ static int mount_sdcard(void) {
         char cmd[160];
         snprintf(cmd, sizeof cmd, "mount -o iocharset=utf8 %s %s 2>/dev/null || mount %s %s 2>/dev/null",
                  try[i], CARD, try[i], CARD);
-        if (run(cmd) == 0 && access(IMG, F_OK) == 0) return 0;
+        if (run(cmd) == 0 && card_ready()) return 0;
     }
     DIR *d = opendir("/dev");
     if (d) {
@@ -171,20 +188,44 @@ static int mount_sdcard(void) {
             snprintf(path, sizeof path, "/dev/%s", e->d_name);
             snprintf(cmd, sizeof cmd, "mount -o iocharset=utf8 %s %s 2>/dev/null || mount %s %s 2>/dev/null",
                      path, CARD, path, CARD);
-            if (run(cmd) == 0 && access(IMG, F_OK) == 0) { closedir(d); return 0; }
+            if (run(cmd) == 0 && card_ready()) { closedir(d); return 0; }
         }
         closedir(d);
     }
     return -1;
 }
 
-/* Validate the SquashFS 4.0 header and size before any erase. */
+/* Read the MainOS app's selection file (a CARD-RELATIVE path written before
+ * rebooting) and resolve it against our own /tmp/sdcard mount into img_path.
+ * If no selection file exists, img_path keeps the legacy rootfs.squashfs
+ * default so older applets still work. Returns 0 if a selection was applied. */
+static int apply_selection(void) {
+    FILE *f = fopen(SELECTION, "r");
+    if (!f) { logline("no selection file; using default %s", IMG); return 0; }
+    char rel[256] = {0};
+    if (!fgets(rel, sizeof rel, f)) { fclose(f); logline("selection file unreadable"); return 0; }
+    fclose(f);
+    size_t n = strlen(rel);
+    while (n && (rel[n-1] == '\n' || rel[n-1] == '\r' || rel[n-1] == ' ')) rel[--n] = '\0';
+    if (!*rel) { logline("selection file empty"); return 0; }
+    /* Reject anything that could escape the card root. */
+    if (!strncmp(rel, "/", 1) || strstr(rel, "..")) {
+        logline("selection '%s' rejected (must be card-relative)", rel);
+        return 0;
+    }
+    snprintf(img_path, sizeof img_path, "%s/%s", CARD, rel);
+    logline("selection applied: flashing '%s' (rel '%s')", img_path, rel);
+    return 1;
+}
+
+/* Validate the SquashFS 4.0 header and size before any erase. Flashes the
+ * image at img_path (the user's selection, or the legacy default). */
 static long long validate_image(void) {
     struct stat st;
-    if (stat(IMG, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) fail("no rootfs.squashfs on card");
+    if (stat(img_path, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) fail("selected image not on card");
     if (st.st_size > MAX_IMAGE) fail("image too large for MainOS partition");
     unsigned char hdr[96];
-    int fd = open(IMG, O_RDONLY);
+    int fd = open(img_path, O_RDONLY);
     if (fd < 0 || read(fd, hdr, sizeof hdr) != (ssize_t)sizeof hdr) { close(fd); fail("cannot read image"); }
     close(fd);
     if (memcmp(hdr, "hsqs", 4)) fail("not a SquashFS image");
@@ -192,7 +233,7 @@ static long long validate_image(void) {
     unsigned char v[4];
     memcpy(v, hdr + 28, 4);
     if (!(v[0] == 4 && v[1] == 0 && v[2] == 0 && v[3] == 0)) fail("not SquashFS version 4");
-    logline("image size %lld bytes, SquashFS 4.0 header OK", (long long)st.st_size);
+    logline("image %s size %lld bytes, SquashFS 4.0 header OK", img_path, (long long)st.st_size);
     return st.st_size;
 }
 
@@ -259,12 +300,18 @@ int main(int argc, char **argv) {
     screen_text(180, 205, 2, MUTED, "MOUNTING CARD");
     screen_show(1);
 
-    if (mount_sdcard() != 0) fail("no SD card with rootfs.squashfs");
+    if (mount_sdcard() != 0) fail("no SD card with selected image");
     /* Card is mounted: open the log on it so every later step is recorded and
      * survives the flash and reboot. */
     logf = fopen(LOG, "w");
     if (logf) setvbuf(logf, NULL, _IONBF, 0);
     logline("SD card mounted; log at %s", LOG);
+
+    /* Resolve WHICH image the user selected in MainOS. The app wrote a
+     * card-relative path to install-file-selection.txt before rebooting; we
+     * resolve it against our own /tmp/sdcard mount. Without the file we fall
+     * back to the legacy rootfs.squashfs default. */
+    apply_selection();
 
     long long size = validate_image();
 
@@ -295,11 +342,12 @@ int main(int argc, char **argv) {
     logline("writing image to %s (%lld bytes)", rootfs_dev, size);
     {
         /* Run nandwrite, appending its progress output to the card log. The
-         * progress lines (page/block writes) land in disc-recovery.log. */
-        char wcmd[320];
+         * progress lines (page/block writes) land in disc-recovery.log. The
+         * image path is quoted so a filename with spaces is handled. */
+        char wcmd[384];
         snprintf(wcmd, sizeof wcmd,
-                 "nandwrite -m -p --input-size=%lld %s %s 2>>%s",
-                 size, rootfs_dev, IMG, LOG);
+                 "nandwrite -m -p --input-size=%lld %s \"%s\" 2>>%s",
+                 size, rootfs_dev, img_path, LOG);
         int rc = run(wcmd);
         if (rc != 0) { stop_watchdog(wd); fail("nandwrite failed"); }
     }
@@ -314,23 +362,23 @@ int main(int argc, char **argv) {
     screen_text(180, 180, 2, MUTED, "READBACK CHECK");
     screen_show(1);
 
-    char verify_cmd[512];
+    char verify_cmd[560];
     /* Head */
     snprintf(verify_cmd, sizeof verify_cmd,
-             "A=$(dd if=%s bs=1 count=%d 2>/dev/null | sha256sum | awk '{print $1}'); "
+             "A=$(dd if=\"%s\" bs=1 count=%d 2>/dev/null | sha256sum | awk '{print $1}'); "
              "B=$(nanddump -s 0 -l %d -a %s 2>/dev/null | sha256sum | awk '{print $1}'); "
              "[ -n \"$A\" ] && [ \"$A\" = \"$B\" ]",
-             IMG, VERIFY, VERIFY, rootfs_dev);
+             img_path, VERIFY, VERIFY, rootfs_dev);
     if (run(verify_cmd) != 0) { stop_watchdog(wd); fail("readback mismatch (head)"); }
     logline("head readback OK");
 
     long long tail_off = size - VERIFY;
     if (tail_off < 0) tail_off = 0;
     snprintf(verify_cmd, sizeof verify_cmd,
-             "A=$(dd if=%s bs=1 skip=%lld count=%d 2>/dev/null | sha256sum | awk '{print $1}'); "
+             "A=$(dd if=\"%s\" bs=1 skip=%lld count=%d 2>/dev/null | sha256sum | awk '{print $1}'); "
              "B=$(nanddump -s %lld -l %d -a %s 2>/dev/null | sha256sum | awk '{print $1}'); "
              "[ -n \"$A\" ] && [ \"$A\" = \"$B\" ]",
-             IMG, tail_off, VERIFY, tail_off, VERIFY, rootfs_dev);
+             img_path, tail_off, VERIFY, tail_off, VERIFY, rootfs_dev);
     if (run(verify_cmd) != 0) { stop_watchdog(wd); fail("readback mismatch (tail)"); }
     logline("tail readback OK");
 

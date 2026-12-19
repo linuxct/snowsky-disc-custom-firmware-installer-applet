@@ -19,6 +19,10 @@
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 CARD=/tmp/sdcard
 IMG=$CARD/rootfs.squashfs
+# The MainOS app writes the user's selected image here as a CARD-RELATIVE path
+# before rebooting into recovery. We resolve it against our own $CARD mount,
+# because the absolute path differs between MainOS and recovery.
+SELECTION=$CARD/install-file-selection.txt
 LOG=/tmp/disc-install.log
 FAIL=/tmp/disc-install.failed
 # The recovery slot is always rootfs2, so the MainOS rootfs target is always
@@ -98,6 +102,20 @@ if ! SDDEV=$(find_sdcard); then
     exit 0
 fi
 log "SD card on $SDDEV"
+
+# Resolve WHICH image the user selected in MainOS. The app wrote a
+# card-relative path to install-file-selection.txt before rebooting; resolve
+# it against our own $CARD mount. Without the file, fall back to the legacy
+# rootfs.squashfs default so older applets still work.
+if [ -f "$SELECTION" ]; then
+    REL=$(head -n 1 "$SELECTION" | tr -d '\r\n ')
+    case "$REL" in
+        ''|/*|*..*) log "selection '$REL' rejected (must be card-relative)" ;;
+        *) IMG="$CARD/$REL"; log "selection applied: flashing '$IMG' (rel '$REL')" ;;
+    esac
+else
+    log "no selection file; using default $IMG"
+fi
 
 if [ ! -f "$IMG" ]; then
     log "no $IMG on card; falling back to stock recovery"
