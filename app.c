@@ -175,9 +175,11 @@ static void frame(const char *title, const char *one, const char *two,
  * card. Play replaces the backup, -vol skips and flashes directly, +vol exits. */
 static void backup_frame(void) {
     screen_clear();
-    screen_text(180, 40, 3, GREEN, "BACKUP EXISTS");
-    screen_text(180, 90, 2, MUTED, "RECOVERY ON CARD");
-    screen_text(180, 130, 2, WHITE, "REPLACE IT?");
+    /* Title at y=52 (scale 3, 21px tall -> 52..73) stays inside the circular
+     * screen; y=40 clipped the top of the glyphs. */
+    screen_text(180, 52, 3, GREEN, "BACKUP EXISTS");
+    screen_text(180, 100, 2, MUTED, "RECOVERY ON CARD");
+    screen_text(180, 140, 2, WHITE, "REPLACE IT?");
     screen_text(180, 200, 2, AMBER, "PLAY: REPLACE");
     screen_text(180, 232, 2, AMBER, "VOL-: SKIP");
     screen_text(180, 264, 2, MUTED, "VOL+: EXIT");
