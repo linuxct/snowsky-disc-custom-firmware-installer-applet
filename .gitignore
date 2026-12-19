@@ -6,3 +6,6 @@ disc-custom-firmware-installer.zip
 # Generated binaries and images (rebuilt by the build scripts)
 recovery/recovery-ui
 recovery/recovery-rootfs.squashfs
+
+# Python bytecode
+__pycache__/
