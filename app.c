@@ -238,13 +238,12 @@ static enum action wait_action(void) {
 static void decision_frame(int has_restore) {
     screen_clear();
     screen_text(180, 40, 3, GREEN, "CUSTOM OS");
-    screen_text(180, 100, 2, WHITE, "INSTALL CUSTOM OS");
+    screen_text(180, 110, 2, WHITE, "INSTALL CUSTOM OS");
     if (has_restore) {
-        screen_text(180, 136, 2, WHITE, "OR RESTORE STOCK");
-        screen_text(180, 172, 2, WHITE, "RECOVERY");
-        screen_text(180, 212, 2, AMBER, "PLAY: INSTALL");
-        screen_text(180, 244, 2, AMBER, "VOL-: RESTORE");
-        screen_text(180, 276, 2, MUTED, "VOL+: EXIT");
+        screen_text(180, 150, 2, WHITE, "OR RESTORE RECOVERY");
+        screen_text(180, 208, 2, AMBER, "PLAY: INSTALL");
+        screen_text(180, 240, 2, AMBER, "VOL-: RESTORE");
+        screen_text(180, 272, 2, MUTED, "VOL+: EXIT");
     } else {
         screen_text(180, 224, 2, AMBER, "PLAY: INSTALL");
         screen_text(180, 256, 2, MUTED, "VOL+: EXIT");
