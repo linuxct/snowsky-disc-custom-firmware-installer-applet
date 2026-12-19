@@ -173,7 +173,7 @@ jobs:
           fi
           # The release name and body mention BOTH the applet version (the tag)
           # and the stock recovery version it was built against.
-          TITLE="Disc Custom Firmware Installer $TAG (built against recovery v$RECOVERY_VERSION, firmware $FIRMWARE_TAG)"
+          TITLE="Disc CFW Installer $TAG (based on recovery v$RECOVERY_VERSION, firmware $FIRMWARE_TAG)"
           {
             printf 'Custom firmware installer applet %s.\n\n' "$TAG"
             printf 'Built against the stock recovery extracted from the latest official Snowsky Disc OTA:\n\n'
