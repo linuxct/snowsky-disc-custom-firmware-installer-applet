@@ -183,22 +183,17 @@ static void backup_frame(void) {
     screen_text(180, 264, 2, MUTED, "VOL+: EXIT");
 }
 
-/* Action screen: title, CRC fingerprint, two info lines, then one line per
- * button action so each is unmistakable. has_restore adds the -vol line. */
-static void action_frame(const char *crc, int has_restore) {
+/* Action screen: title, CRC fingerprint, two info lines, then the two button
+ * actions (play installs, +vol exits). The restore option lives on the
+ * first-run decision screen, not here. */
+static void action_frame(const char *crc) {
     screen_clear();
     screen_text(180, 40, 3, GREEN, "CUSTOM OS");
     screen_text(180, 84, 2, MUTED, crc);          /* "CRC:xxxxxxxx" */
     screen_text(180, 124, 2, WHITE, "WRITES RECOVERY");
     screen_text(180, 160, 2, WHITE, "THEN MAINOS");
-    if (has_restore) {
-        screen_text(180, 208, 2, AMBER, "PLAY: INSTALL");
-        screen_text(180, 240, 2, AMBER, "VOL-: RESTORE");
-        screen_text(180, 272, 2, MUTED, "VOL+: EXIT");
-    } else {
-        screen_text(180, 224, 2, AMBER, "PLAY: INSTALL");
-        screen_text(180, 256, 2, MUTED, "VOL+: EXIT");
-    }
+    screen_text(180, 224, 2, AMBER, "PLAY: INSTALL");
+    screen_text(180, 256, 2, MUTED, "VOL+: EXIT");
 }
 
 static int stop(const char *message) {
@@ -207,8 +202,8 @@ static int stop(const char *message) {
     return 1;
 }
 
-/* User actions on the install screen. Play installs; +vol exits; -vol
- * restores the stock recovery (only offered when a backup exists). */
+/* User actions. Play installs; +vol exits; -vol is ignored on the install
+ * screen (restore lives on the first-run decision screen). */
 enum action { ACT_NONE = 0, ACT_PLAY, ACT_VOL_UP, ACT_VOL_DOWN };
 
 /* Wait up to ~30s for a key press. Returns the logical action, or ACT_NONE on
@@ -388,7 +383,7 @@ static int custom_install(const char *rootfs, int preview) {
     /* Label the fingerprint so it is clearly a CRC, not a version or hash. */
     char crc[32];
     snprintf(crc, sizeof crc, "CRC:%s", mdigest);
-    action_frame(crc, have_backup);
+    action_frame(crc);
     if (preview) return screen_preview();
 
     enum action act;
@@ -396,18 +391,12 @@ static int custom_install(const char *rootfs, int preview) {
         act = wait_action();
         if (act == ACT_PLAY) break;
         if (act == ACT_VOL_UP) { dlog("custom_install: user exited (+vol)"); return 0; }
-        if (act == ACT_VOL_DOWN && have_backup) break;   /* restore chosen */
-        /* ACT_NONE (timeout) or -vol with no backup: keep waiting, but re-show
-         * the screen so it never blanks out. */
-        if (act == ACT_NONE) {
-            action_frame(crc, have_backup);
+        /* ACT_NONE (timeout) or -vol: keep waiting, but re-show the screen
+         * so it never blanks out. */
+        if (act == ACT_NONE || act == ACT_VOL_DOWN) {
+            action_frame(crc);
             if (screen_show(1)) return 0;
         }
-    }
-
-    if (act == ACT_VOL_DOWN) {
-        /* Restore the stock recovery from the backup, then reboot to MainOS. */
-        return restore_and_reboot(backup);
     }
 
     /* Play: install. Switch to the Installing screen IMMEDIATELY. The images
