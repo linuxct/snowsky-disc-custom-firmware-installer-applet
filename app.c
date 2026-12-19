@@ -313,9 +313,9 @@ static void select_frame(int idx, int total) {
     screen_text(180, 40, 3, GREEN, title);
     screen_text(180, 96, 1, WHITE, shown);
     screen_text(180, 140, 2, MUTED, g_cand[idx].from_card ? "SD CARD" : "APP FOLDER");
-    screen_text(180, 200, 2, AMBER, "VOL+: NEXT");
-    screen_text(180, 232, 2, AMBER, "VOL-: PREV");
-    screen_text(180, 264, 2, AMBER, "PLAY: INSTALL");
+    screen_text(180, 200, 2, AMBER, "PLAY: INSTALL");
+    screen_text(180, 232, 2, AMBER, "VOL+: NEXT");
+    screen_text(180, 264, 2, AMBER, "VOL-: PREV");
 }
 
 /* Cycle through the detected squashfs candidates with +vol (next) and -vol
