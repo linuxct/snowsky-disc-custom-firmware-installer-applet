@@ -38,3 +38,7 @@ bash build-dropbear-rootfs.sh <stock-main-rootfs.squashfs> <out>  # builds the d
 - No FiiO signature mechanism is bypassed; nothing signed is modified.
 - MainOS is never written while live: flashing happens only after the device has rebooted into the recovery slot.
 - The stock recovery binary is kept as a fallback: a card without `rootfs.squashfs` leaves the device behaving like stock recovery.
+
+## License
+
+Disc Custom Firmware Installer is licensed under the [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE). This license does not cover FiiO firmware.
