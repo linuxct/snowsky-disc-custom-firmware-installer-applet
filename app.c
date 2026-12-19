@@ -175,14 +175,14 @@ static void frame(const char *title, const char *one, const char *two,
  * card. Play replaces the backup, -vol skips and flashes directly, +vol exits. */
 static void backup_frame(void) {
     screen_clear();
-    /* Title at y=52 (scale 3, 21px tall -> 52..73) stays inside the circular
-     * screen; y=40 clipped the top of the glyphs. */
-    screen_text(180, 52, 3, GREEN, "BACKUP EXISTS");
-    screen_text(180, 100, 2, MUTED, "RECOVERY ON CARD");
-    screen_text(180, 140, 2, WHITE, "REPLACE IT?");
-    screen_text(180, 200, 2, AMBER, "PLAY: REPLACE");
-    screen_text(180, 232, 2, AMBER, "VOL-: SKIP");
-    screen_text(180, 264, 2, MUTED, "VOL+: EXIT");
+    /* Title at y=60 (scale 3, 21px tall -> 60..81) clears the circle edge with
+     * ~13px margin; body and actions shifted down to match, all inside. */
+    screen_text(180, 60, 3, GREEN, "BACKUP EXISTS");
+    screen_text(180, 108, 2, MUTED, "RECOVERY ON CARD");
+    screen_text(180, 148, 2, WHITE, "REPLACE IT?");
+    screen_text(180, 206, 2, AMBER, "PLAY: REPLACE");
+    screen_text(180, 238, 2, AMBER, "VOL-: SKIP");
+    screen_text(180, 270, 2, MUTED, "VOL+: EXIT");
 }
 
 /* Action screen: title, CRC fingerprint, two info lines, then the two button
