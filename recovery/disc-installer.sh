@@ -167,6 +167,14 @@ DST_TAIL=$(nanddump -s $TAIL_OFF -l $VERIFY_SIZE -a "$ROOTFS_DEV" 2>/dev/null | 
 [ -n "$SRC_TAIL" ] && [ "$SRC_TAIL" = "$DST_TAIL" ] || fail "readback mismatch (tail)"
 log "tail readback OK"
 
+# The selected image flashed and verified cleanly. Remove the selection file so
+# a later boot never re-flashes a stale selection; the MainOS app writes a
+# fresh one for each install.
+if [ -f "$SELECTION" ]; then
+    rm -f "$SELECTION" && log "selection file removed after readback OK" || log "could not remove selection file"
+fi
+sync
+
 # Flip the boot flag to land on the newly written MainOS slot.
 log "flipping boot flag to MainOS"
 set_boot_mainos || fail "cannot flip boot flag"

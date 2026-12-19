@@ -21,6 +21,7 @@
 #define _GNU_SOURCE
 #include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -381,6 +382,13 @@ int main(int argc, char **argv) {
              img_path, tail_off, VERIFY, tail_off, VERIFY, rootfs_dev);
     if (run(verify_cmd) != 0) { stop_watchdog(wd); fail("readback mismatch (tail)"); }
     logline("tail readback OK");
+
+    /* The selected image flashed and verified cleanly. Remove the selection
+     * file so a later boot never re-flashes a stale selection; the MainOS app
+     * writes a fresh one for each install. */
+    if (remove(SELECTION) == 0) logline("selection file removed after readback OK");
+    else logline("could not remove selection file: %s", strerror(errno));
+    run("sync");
 
     /* Flip the boot flag back to MainOS: write "ota:kernel" to the ota mtd. */
     logline("flipping boot flag to MainOS");
