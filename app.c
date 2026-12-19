@@ -39,6 +39,18 @@
  * MainOS payload, so it is never offered. */
 #define MAX_CANDIDATES 16
 #define NAME_MAX_LEN 96
+/* Marquee geometry: the filename is drawn at scale 2 (12 screen px per
+ * character cell). The visible window is the circle's chord at the filename's
+ * y (~312px = 156 two-px columns). Long names scroll through this window;
+ * short names are shown static (no scroll). */
+#define MARQUEE_SCALE 2
+#define MARQUEE_CELL 12            /* 6 chars * 2 scale px per cell */
+#define MARQUEE_WIN_WORDS 156      /* ~312px window in 2px columns */
+#define MARQUEE_BUF_WORDS (MAX_CANDIDATES > 0 ? (NAME_MAX_LEN * 6 + 24) : 0)
+/* Pre-rendered marquee source for the highlighted candidate, rebuilt when the
+ * selection changes. */
+static unsigned g_marquee[MARQUEE_BUF_WORDS];
+static int g_marquee_words;        /* words used by the current name */
 typedef struct {
     char path[280];    /* full path used for the flash (dir + 255-byte name + slack) */
     char name[NAME_MAX_LEN]; /* basename shown on screen */
@@ -300,52 +312,94 @@ static int ask_first(int *restore) {
     }
 }
 
+/* Rebuild the marquee source buffer for the highlighted candidate. Returns the
+ * number of words the name occupies (0 if it fits without scrolling). */
+static int build_marquee(int idx) {
+    g_marquee_words = screen_text_buf(g_marquee, (int)sizeof g_marquee / sizeof g_marquee[0],
+                                      g_cand[idx].name);
+    return g_marquee_words;
+}
+
 /* Selection screen for choosing which squashfs to install. Shows the
- * highlighted file's name (truncated to fit), its index, and the three button
- * actions. idx is 0-based; total is the candidate count. */
-static void select_frame(int idx, int total) {
+ * highlighted file's name, its index, and the three button actions. Long names
+ * are drawn as a marquee: start is the buffer word offset that scrolls through
+ * the centered window; 0 means "show from the beginning" (used for names that
+ * fit without scrolling). idx is 0-based; total is the candidate count. */
+static void select_frame(int idx, int total, int start) {
     char title[24];
     snprintf(title, sizeof title, "SELECT %d/%d", idx + 1, total);
-    /* Show the file name at scale 2. The screen is a CIRCLE, so the usable
-     * width at this y-position is the circle's chord (~318px), not the 360px
-     * bounding box. (6*len-1)*2 <= 312 (chord minus a safety margin) ->
-     * len <= 26; truncate longer names with a trailing '.' so nothing spills
-     * past the round edge. */
-    char shown[NAME_MAX_LEN + 1];
-    snprintf(shown, sizeof shown, "%s", g_cand[idx].name);
-    size_t slen = strlen(shown);
-    if ((6 * slen - 1) * 2 > 312) {
-        shown[25] = '\0';
-        slen = 25;
-        if (slen > 0) shown[slen - 1] = '.';
-    }
     screen_clear();
     screen_text(180, 40, 3, GREEN, title);
-    screen_text(180, 96, 2, WHITE, shown);
+    if (g_marquee_words > MARQUEE_WIN_WORDS) {
+        /* Long name: scroll a chord-wide window over the pre-rendered buffer,
+         * clipped to the circle so nothing spills past the round edge. */
+        screen_blit(g_marquee, g_marquee_words, start, MARQUEE_WIN_WORDS, 96, WHITE);
+    } else {
+        /* Fits: draw the whole name centered, no scroll. */
+        char shown[NAME_MAX_LEN + 1];
+        snprintf(shown, sizeof shown, "%s", g_cand[idx].name);
+        screen_text(180, 96, 2, WHITE, shown);
+    }
     screen_text(180, 140, 2, MUTED, g_cand[idx].from_card ? "SD CARD" : "APP FOLDER");
     screen_text(180, 200, 2, AMBER, "PLAY: INSTALL");
     screen_text(180, 232, 2, AMBER, "VOL+: NEXT");
     screen_text(180, 264, 2, AMBER, "VOL-: PREV");
 }
 
+/* Maximum scroll offset for the marquee: the name must stay fully visible by
+ * scrolling, so the window can advance until its last word reaches the name's
+ * end. 0 when the name fits without scrolling. */
+static int marquee_max_start(void) {
+    if (g_marquee_words <= MARQUEE_WIN_WORDS) return 0;
+    return g_marquee_words - MARQUEE_WIN_WORDS;
+}
+
 /* Cycle through the detected squashfs candidates with +vol (next) and -vol
  * (prev); play confirms the highlighted one and returns its full path in
- * out. Returns 0 on selection, 1 if the screen died. Re-shows on timeout so
- * the list never blanks. */
+ * out. Long names scroll as a marquee while the user waits. Returns 0 on
+ * selection, 1 if the screen died. */
 static int pick_image(char *out, size_t out_len) {
     int idx = 0;
+    int start = 0;                 /* current marquee scroll offset (words) */
+    build_marquee(idx);
+    int maxstart = marquee_max_start();
     for (;;) {
-        select_frame(idx, g_ncand);
+        select_frame(idx, g_ncand, start);
         if (screen_show(1)) return 1;
-        enum action act = wait_action();
+        /* Poll the nonblocking key fd while advancing the marquee. Each loop
+         * advances the scroll a couple of words and re-shows, pausing briefly;
+         * a key press breaks out immediately. */
+        int keys = disc_hw_keys_open();
+        enum action act = ACT_NONE;
+        for (int tick = 0; tick < 600 && act == ACT_NONE; ++tick) {
+            if (maxstart > 0) {
+                start += 2;                 /* scroll speed: 2 words per frame */
+                if (start > maxstart) start = 0; /* loop the marquee */
+                select_frame(idx, g_ncand, start);
+                if (screen_show(1)) { close(keys); return 1; }
+            }
+            if (keys >= 0) {
+                unsigned code; int value;
+                if (disc_hw_keys_read(keys, &code, &value) == 1 && value == 1) {
+                    switch (disc_hw_key_from_code(code)) {
+                        case DISC_KEY_PLAY:        act = ACT_PLAY;     break;
+                        case DISC_KEY_VOLUME_UP:   act = ACT_VOL_UP;   break;
+                        case DISC_KEY_VOLUME_DOWN: act = ACT_VOL_DOWN; break;
+                        default: break;
+                    }
+                }
+            }
+            if (act == ACT_NONE) usleep(30000); /* ~30ms between frames */
+        }
+        if (keys >= 0) close(keys);
         if (act == ACT_PLAY) {
             dlog("custom_install: selected candidate %d -> %s", idx, g_cand[idx].path);
             snprintf(out, out_len, "%s", g_cand[idx].path);
             return 0;
         }
-        if (act == ACT_VOL_UP)   idx = (idx + 1) % g_ncand; /* next, wrap */
-        else if (act == ACT_VOL_DOWN) idx = (idx - 1 + g_ncand) % g_ncand; /* prev, wrap */
-        /* ACT_NONE (timeout): loop re-shows the same screen. */
+        if (act == ACT_VOL_UP)   { idx = (idx + 1) % g_ncand; start = 0; build_marquee(idx); maxstart = marquee_max_start(); }
+        else if (act == ACT_VOL_DOWN) { idx = (idx - 1 + g_ncand) % g_ncand; start = 0; build_marquee(idx); maxstart = marquee_max_start(); }
+        /* no key (timeout): loop continues, marquee keeps scrolling */
     }
 }
 
