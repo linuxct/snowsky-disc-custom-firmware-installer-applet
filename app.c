@@ -236,6 +236,69 @@ static enum action wait_action(void) {
     return result;
 }
 
+/* First screen of the app: ask what to do BEFORE any image selection, so the
+ * user always has an exit and a restore option up front. PLAY proceeds to the
+ * image selection, VOL- restores the stock recovery from the backup (only
+ * offered when one exists), VOL+ exits. */
+static void decision_frame(int has_restore) {
+    screen_clear();
+    screen_text(180, 40, 3, GREEN, "CUSTOM OS");
+    screen_text(180, 110, 2, WHITE, "INSTALL CUSTOM OS?");
+    if (has_restore) {
+        screen_text(180, 150, 2, WHITE, "OR RESTORE STOCK?");
+        screen_text(180, 208, 2, AMBER, "PLAY: INSTALL");
+        screen_text(180, 240, 2, AMBER, "VOL-: RESTORE");
+        screen_text(180, 272, 2, MUTED, "VOL+: EXIT");
+    } else {
+        screen_text(180, 224, 2, AMBER, "PLAY: INSTALL");
+        screen_text(180, 256, 2, MUTED, "VOL+: EXIT");
+    }
+}
+
+/* Write the stock recovery back from the card backup, then reboot to
+ * MainOS. Shared by the first-run decision screen and the install screen. */
+static int restore_and_reboot(const char *backup) {
+    frame("Restoring", "Writing stock", "recovery from", "backup", "Do not power off");
+    screen_show(1);
+    dlog("restore: start -> %s", backup);
+    const char *reason = restore_recovery(backup);
+    if (reason) { dlog("restore: failed: %s", reason); return stop(reason); }
+    dlog("restore: done, rebooting");
+    sync();
+    frame("Rebooting", "Booting stock", "recovery restored", "from SD card", "Keep card inserted");
+    screen_show(1);
+    sleep(2);
+    system("reboot -f");
+    return 0;
+}
+
+/* Show the first-run decision screen and wait for the choice. Returns 0 when
+ * the user chose (check *restore), 1 to exit, -1 if the screen died. */
+static int ask_first(int *restore) {
+    char backup[128];
+    snprintf(backup, sizeof backup, CARD "/recovery-backup.mtd");
+    int have_backup = !access(backup, F_OK);
+    *restore = 0;
+    decision_frame(have_backup);
+    if (screen_show(1)) return -1;
+    dlog("app: first-run decision shown (have_backup=%d)", have_backup);
+    for (;;) {
+        enum action act = wait_action();
+        if (act == ACT_PLAY) { dlog("app: user chose install"); return 0; }
+        if (act == ACT_VOL_UP) { dlog("app: user exited (+vol)"); return 1; }
+        if (act == ACT_VOL_DOWN && have_backup) {
+            *restore = 1;
+            dlog("app: user chose restore (-vol)");
+            return 0;
+        }
+        /* ACT_NONE (timeout): re-show so it never blanks, keep waiting. */
+        if (act == ACT_NONE) {
+            decision_frame(have_backup);
+            if (screen_show(1)) return -1;
+        }
+    }
+}
+
 /* Selection screen for choosing which squashfs to install. Shows the
  * highlighted file's name (truncated to fit), its index, and the three button
  * actions. idx is 0-based; total is the candidate count. */
@@ -344,18 +407,7 @@ static int custom_install(const char *rootfs, int preview) {
 
     if (act == ACT_VOL_DOWN) {
         /* Restore the stock recovery from the backup, then reboot to MainOS. */
-        frame("Restoring", "Writing stock", "recovery from", "backup", "Do not power off");
-        screen_show(1);
-        dlog("custom_install: restore start -> %s", backup);
-        reason = restore_recovery(backup);
-        if (reason) { dlog("custom_install: restore failed: %s", reason); return stop(reason); }
-        dlog("custom_install: restore done, rebooting");
-        sync();
-        frame("Rebooting", "Booting stock", "recovery restored", "from SD card", "Keep card inserted");
-        screen_show(1);
-        sleep(2);
-        system("reboot -f");
-        return 0;
+        return restore_and_reboot(backup);
     }
 
     /* Play: install. Switch to the Installing screen IMMEDIATELY. The images
@@ -473,6 +525,21 @@ int main(int argc, char **argv) {
     int preview = argc == 2 && !strcmp(argv[1], "--preview");
     if (argc != 1 && !preview) return 1;
     if (!current_version(&now)) return stop("Not DISC main OS");
+
+    /* First ask what the user wants to do: install a custom OS, restore the
+     * stock recovery from the backup, or exit. This runs before any image is
+     * scanned or selected, so there is always an exit and a restore option. */
+    if (!preview) {
+        int restore = 0;
+        int r = ask_first(&restore);
+        if (r == 1) return 0;              /* user exited (+vol) */
+        if (r == -1) return 1;             /* screen died */
+        if (restore) {
+            char backup[128];
+            snprintf(backup, sizeof backup, CARD "/recovery-backup.mtd");
+            return restore_and_reboot(backup);
+        }
+    }
 
     /* Resolve the input image. First scan the app folder (cwd) and the SD-card
      * root for installable *.squashfs MainOS images. If several are found, let
