@@ -30,6 +30,65 @@
 #define FLAG_RECOVERY "ota:kernel2"
 #define FLAG_MAIN "ota:kernel"
 
+/* Candidates offered for installation: plain *.squashfs MainOS images found
+ * in the app folder (cwd) or at the SD-card root. The recovery image is not a
+ * MainOS payload, so it is never offered. */
+#define MAX_CANDIDATES 16
+#define NAME_MAX_LEN 96
+typedef struct {
+    char path[280];    /* full path used for the flash (dir + 255-byte name + slack) */
+    char name[NAME_MAX_LEN]; /* basename shown on screen */
+    int from_card;     /* 1 if found at the card root, 0 if in the app folder */
+} candidate_t;
+static candidate_t g_cand[MAX_CANDIDATES];
+static int g_ncand;
+
+/* Add one candidate if it is a regular *.squashfs file that is not the
+ * recovery image. Directory prefix is prepended to build the full path.
+ * Names at least as long as the display buffer are skipped, so the compiler
+ * can prove neither snprintf truncates. */
+static void add_candidate(const char *dir, const char *base, int from_card) {
+    if (g_ncand >= MAX_CANDIDATES) return;
+    size_t baselen = strlen(base);
+    if (baselen >= NAME_MAX_LEN) return; /* too long to display safely */
+    const char *ext = strrchr(base, '.');
+    if (!ext || strcasecmp(ext, ".squashfs")) return;
+    if (!strcasecmp(base, RECOVERY_IMG)) return; /* recovery, not a payload */
+    int n = g_ncand;
+    /* dir is "." or CARD ("/tmp/sdcard"); base is < NAME_MAX_LEN. Both fit. */
+    snprintf(g_cand[n].path, sizeof g_cand[n].path, "%s/%s", dir, base);
+    memcpy(g_cand[n].name, base, baselen);
+    g_cand[n].name[baselen] = '\0';
+    g_cand[n].from_card = from_card;
+    g_ncand++;
+}
+
+/* Scan the app folder (cwd) and the SD-card root for installable squashfs
+ * images. Results are sorted by name so the order is deterministic across
+ * runs. Returns the number of candidates found. */
+static int scan_candidates(void) {
+    g_ncand = 0;
+    const char *dirs[2] = { ".", CARD };
+    for (int d = 0; d < 2; ++d) {
+        DIR *dir = opendir(dirs[d]);
+        if (!dir) continue;
+        struct dirent *e;
+        while ((e = readdir(dir))) {
+            if (e->d_name[0] == '.') continue;
+            add_candidate(dirs[d], e->d_name, d == 1);
+        }
+        closedir(dir);
+    }
+    /* Deterministic order: sort by display name. */
+    for (int i = 1; i < g_ncand; ++i)
+        for (int j = i; j > 0 && strcmp(g_cand[j - 1].name, g_cand[j].name) > 0; --j) {
+            candidate_t tmp = g_cand[j];
+            g_cand[j] = g_cand[j - 1];
+            g_cand[j - 1] = tmp;
+        }
+    return g_ncand;
+}
+
 enum { WHITE = 0xf3f7fa, MUTED = 0x98b2ca, GREEN = 0x6eebbd, AMBER = 0xffc674 };
 
 /* Diagnostic log written to the card so a crash leaves a trace of the last
@@ -175,6 +234,45 @@ static enum action wait_action(void) {
     }
     close(keys);
     return result;
+}
+
+/* Selection screen for choosing which squashfs to install. Shows the
+ * highlighted file's name (truncated to fit), its index, and the three button
+ * actions. idx is 0-based; total is the candidate count. */
+static void select_frame(int idx, int total) {
+    char title[24];
+    snprintf(title, sizeof title, "SELECT %d/%d", idx + 1, total);
+    /* Show the file name at scale 1 so long names fit the 360px width. */
+    char shown[NAME_MAX_LEN + 1];
+    snprintf(shown, sizeof shown, "%s", g_cand[idx].name);
+    screen_clear();
+    screen_text(180, 40, 3, GREEN, title);
+    screen_text(180, 96, 1, WHITE, shown);
+    screen_text(180, 140, 2, MUTED, g_cand[idx].from_card ? "SD CARD" : "APP FOLDER");
+    screen_text(180, 200, 2, AMBER, "VOL+: NEXT");
+    screen_text(180, 232, 2, AMBER, "VOL-: PREV");
+    screen_text(180, 264, 2, AMBER, "PLAY: INSTALL");
+}
+
+/* Cycle through the detected squashfs candidates with +vol (next) and -vol
+ * (prev); play confirms the highlighted one and returns its full path in
+ * out. Returns 0 on selection, 1 if the screen died. Re-shows on timeout so
+ * the list never blanks. */
+static int pick_image(char *out, size_t out_len) {
+    int idx = 0;
+    for (;;) {
+        select_frame(idx, g_ncand);
+        if (screen_show(1)) return 1;
+        enum action act = wait_action();
+        if (act == ACT_PLAY) {
+            dlog("custom_install: selected candidate %d -> %s", idx, g_cand[idx].path);
+            snprintf(out, out_len, "%s", g_cand[idx].path);
+            return 0;
+        }
+        if (act == ACT_VOL_UP)   idx = (idx + 1) % g_ncand; /* next, wrap */
+        else if (act == ACT_VOL_DOWN) idx = (idx - 1 + g_ncand) % g_ncand; /* prev, wrap */
+        /* ACT_NONE (timeout): loop re-shows the same screen. */
+    }
 }
 
 static int current_version(struct versions *v) {
@@ -376,18 +474,28 @@ int main(int argc, char **argv) {
     if (argc != 1 && !preview) return 1;
     if (!current_version(&now)) return stop("Not DISC main OS");
 
-    /* Resolve the input image: custom rootfs beside the executable first, then
-     * at the card root; otherwise an OTA update.zip in either location. */
-    char inpath[160];
+    /* Resolve the input image. First scan the app folder (cwd) and the SD-card
+     * root for installable *.squashfs MainOS images. If several are found, let
+     * the user pick one with +vol/-vol and install it with play. A single
+     * candidate is installed directly. With no squashfs, fall back to an OTA
+     * update.zip in either location. */
+    char inpath[280];
     const char *src = NULL;
     int is_rootfs = 0;
     struct stat source;
-    if (!lstat(ROOTFS, &source) && S_ISREG(source.st_mode)) {
-        src = ROOTFS;
-        is_rootfs = 1;
-    } else if (!lstat(CARD "/" ROOTFS, &source) && S_ISREG(source.st_mode)) {
-        snprintf(inpath, sizeof inpath, "%s/%s", CARD, ROOTFS);
-        src = inpath;
+    int ncand = scan_candidates();
+    dlog("main: found %d squashfs candidate(s)", ncand);
+    if (ncand > 0) {
+        if (ncand == 1 || preview) {
+            /* One image, or a documentation preview: no interactive selection,
+             * use the first candidate directly. */
+            snprintf(inpath, sizeof inpath, "%s", g_cand[0].path);
+            src = inpath;
+        } else {
+            /* Several images: let the user choose which to install. */
+            if (pick_image(inpath, sizeof inpath)) return 1;
+            src = inpath;
+        }
         is_rootfs = 1;
     } else if (!lstat(INPUT, &source) && S_ISREG(source.st_mode)) {
         src = INPUT;
