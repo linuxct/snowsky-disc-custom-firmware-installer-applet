@@ -5,6 +5,15 @@ on:
     branches: [main]
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish a GitHub release (otherwise build only)'
+        type: boolean
+        default: false
+      release_version:
+        description: 'Release tag to publish (e.g. v0.1.0); used when publishing from a manual run'
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -122,7 +131,10 @@ jobs:
             build-info.txt
 
   release:
-    if: github.ref_type == 'tag' && !github.event.deleted
+    # Run on a version tag, or when a manual run selects the publish toggle.
+    if: >-
+      (github.ref_type == 'tag' && !github.event.deleted) ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish_release)
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -141,17 +153,35 @@ jobs:
           RECOVERY_VERSION="$(grep '^RECOVERY_VERSION=' build-info.txt | cut -d= -f2)"
           FIRMWARE_TAG="$(grep '^FIRMWARE_TAG=' build-info.txt | cut -d= -f2)"
           RECOVERY_SHA="$(grep '^RECOVERY_SHA256=' build-info.txt | cut -d= -f2)"
+          # Determine the release tag. On a tag push, GITHUB_REF_NAME is the tag.
+          # On a manual run with the toggle, use the provided release_version and
+          # create the tag at the current commit so the release is verifiable.
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            TAG="$GITHUB_REF_NAME"
+          else
+            TAG="${{ inputs.release_version }}"
+            if [ -z "$TAG" ]; then
+              echo "::error::release_version input is required when publishing from a manual run"
+              exit 1
+            fi
+            # Create the tag ref at the commit that was built, via the API, so no
+            # local git credentials are needed. gh release create --verify-tag
+            # then finds the tag.
+            SHA="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq .sha)"
+            gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="refs/tags/$TAG" -f sha="$SHA" >/dev/null
+          fi
           # The release name and body mention BOTH the applet version (the tag)
           # and the stock recovery version it was built against.
-          TITLE="Disc Custom Firmware Installer $GITHUB_REF_NAME (built against recovery v$RECOVERY_VERSION, firmware $FIRMWARE_TAG)"
+          TITLE="Disc Custom Firmware Installer $TAG (built against recovery v$RECOVERY_VERSION, firmware $FIRMWARE_TAG)"
           {
-            printf 'Custom firmware installer applet %s.\n\n' "$GITHUB_REF_NAME"
+            printf 'Custom firmware installer applet %s.\n\n' "$TAG"
             printf 'Built against the stock recovery extracted from the latest official Snowsky Disc OTA:\n\n'
             printf -- '- Stock recovery version: **v%s**\n' "$RECOVERY_VERSION"
             printf -- '- Source firmware release: **%s** (linuxct/snowsky-disc-firmware-archive)\n' "$FIRMWARE_TAG"
             printf -- '- Stock recovery SHA-256: `%s`\n\n' "$RECOVERY_SHA"
             printf 'The applet installs a plain (non-encrypted) custom MainOS rootfs from an SD card via a custom recovery that replaces FiiO%s recovery hook. No FiiO signature mechanism is bypassed; MainOS is never written live.\n' "'"
           } > release-notes.md
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
             --verify-tag --title "$TITLE" --notes-file release-notes.md \
             disc-custom-firmware-installer.zip disc-custom-firmware-installer.zip.sha256
