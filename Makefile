@@ -1,7 +1,14 @@
 SHELL := /bin/bash
 .DELETE_ON_ERROR:
 SDK := ../snowsky-disc-sdk
-CROSS ?= ../snowsky_dump/tools/toolchain/mips-gcc720-glibc229/bin/mips-linux-gnu-
+# Use the local toolchain when present; otherwise fall back to a mips-linux-gnu-
+# on PATH (how CI installs it via the k1-discovery tarball).
+LOCAL_TC := ../snowsky_dump/tools/toolchain/mips-gcc720-glibc229/bin/mips-linux-gnu-
+ifneq ($(wildcard $(LOCAL_TC)gcc),)
+CROSS ?= $(LOCAL_TC)
+else
+CROSS ?= mips-linux-gnu-
+endif
 CC := $(CROSS)gcc
 ABI := -EL -march=mips32r2 -mabi=32 -mhard-float -mfp64 -mnan=2008
 REV := 1eda2e180b2697ed3a9184ac67c79c9ded631c1f
