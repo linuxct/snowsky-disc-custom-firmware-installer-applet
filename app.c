@@ -306,14 +306,17 @@ static int ask_first(int *restore) {
 static void select_frame(int idx, int total) {
     char title[24];
     snprintf(title, sizeof title, "SELECT %d/%d", idx + 1, total);
-    /* Show the file name at scale 2. 360px wide screen fits (6*len-1)*2 <= 360
-     * -> len <= 30; truncate longer names with an ellipsis. */
+    /* Show the file name at scale 2. The screen is a CIRCLE, so the usable
+     * width at this y-position is the circle's chord (~318px), not the 360px
+     * bounding box. (6*len-1)*2 <= 312 (chord minus a safety margin) ->
+     * len <= 26; truncate longer names with a trailing '.' so nothing spills
+     * past the round edge. */
     char shown[NAME_MAX_LEN + 1];
     snprintf(shown, sizeof shown, "%s", g_cand[idx].name);
     size_t slen = strlen(shown);
-    if ((6 * slen - 1) * 2 > 360) {
-        shown[29] = '\0';
-        slen = 29;
+    if ((6 * slen - 1) * 2 > 312) {
+        shown[25] = '\0';
+        slen = 25;
         if (slen > 0) shown[slen - 1] = '.';
     }
     screen_clear();
