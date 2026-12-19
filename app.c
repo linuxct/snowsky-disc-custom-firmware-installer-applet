@@ -281,9 +281,12 @@ static int custom_install(const char *rootfs, int preview) {
         }
     }
 
-    frame("Installing", "Backing up", "recovery, then", "flashing MainOS", "Do not power off");
+    if (do_backup)
+        frame("Installing", "Backing up", "recovery, then", "flashing MainOS", "Do not power off");
+    else
+        frame("Installing", "Skipping", "backup, flashing", "MainOS", "Do not power off");
     screen_show(1);
-    dlog("custom_install: confirmed, proceeding to backup+flash");
+    dlog("custom_install: confirmed, proceeding to %s", do_backup ? "backup+flash" : "flash (backup skipped)");
     if (!screen_show(1)) {
         if (do_backup) {
             /* Save the stock recovery partition to the card first, so it can be
