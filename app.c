@@ -45,7 +45,11 @@
  * short names are shown static (no scroll). */
 #define MARQUEE_SCALE 2
 #define MARQUEE_CELL 12            /* 6 chars * 2 scale px per cell */
-#define MARQUEE_WIN_WORDS 156      /* ~312px window in 2px columns */
+/* The filename band sits at y=96..109, where the 360px circle's chord is
+ * ~318px. A 150-word window = 300px fits inside that chord with ~9px margin
+ * each side, so glyphs are never cut by the round border. 156 words (312px)
+ * was too wide and clipped at the edges. */
+#define MARQUEE_WIN_WORDS 150      /* 300px window, inside the ~318px chord */
 #define MARQUEE_BUF_WORDS (MAX_CANDIDATES > 0 ? (NAME_MAX_LEN * 6 + 24) : 0)
 /* Pre-rendered marquee source for the highlighted candidate, rebuilt when the
  * selection changes. */
