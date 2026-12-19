@@ -1,0 +1,29 @@
+#!/bin/sh
+#
+# Custom SNOWSKY DISC recovery launcher.
+#
+# Replaces FiiO's stock S98FIIO_recovery hook. It runs our own recovery-ui
+# binary, which draws its own framebuffer UI and drives the offline MainOS
+# flash with mtd-utils only. The stock FiiO recovery binary is never invoked,
+# so the FiiO Chinese/English recovery screen never appears.
+#
+# If the SD card carries a plain rootfs.squashfs, recovery-ui flashes MainOS
+# while the device is offline (we are running from the recovery slot) and
+# reboots into the new system. Logs are written to the SD card throughout.
+
+case "$1" in
+  start)
+    if [ -x /usr/bin/recovery-ui ]; then
+      /usr/bin/recovery-ui
+    elif [ -x /etc/disc-installer.sh ]; then
+      /etc/disc-installer.sh
+    else
+      recovery
+    fi
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+
+exit $?

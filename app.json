@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "name": "Disc CFW Installer",
+  "executable": "disc-custom-firmware-installer",
+  "icon": "icon.png",
+  "audio_mode": "self",
+  "power_manage": "y",
+  "long_press_exit": "y"
+}
