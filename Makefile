@@ -17,7 +17,14 @@ NAME := disc-custom-firmware-installer
 RECOVERY := recovery-rootfs.squashfs
 APP := card/$(NAME)
 
-.PHONY: all clean
+SHARED := session.c device.c gpio.c nand.c squash.c ui.c $(SDK)/display.c
+HEADERS := session.h device.h gpio.h nand.h image.h ui.h $(SDK)/include/display.h
+CFLAGS := $(ABI) -Os -Wall -Wextra -Werror -D_FILE_OFFSET_BITS=64 -ffunction-sections -fdata-sections -I.build -I$(SDK)/include
+LDLIBS := -Wl,--gc-sections,-rpath-link,$(LIB) -L$(LIB) -l:libcrypto.so.1.1
+HOSTCC ?= cc
+HOSTFLAGS := -std=gnu11 -D_FILE_OFFSET_BITS=64 -Os -Wall -Wextra -Werror
+
+.PHONY: all clean test
 all: $(NAME).zip
 
 .build $(APP):
@@ -35,16 +42,38 @@ all: $(NAME).zip
 	curl -fsSL https://raw.githubusercontent.com/zlib-ng/minizip-ng/2.9.1/$*.h -o $@
 	echo '$(HASH)  $@' | sha256sum -c -
 
-$(APP)/$(NAME): app.c verify.c verify.h session.c session.h squash.c squash.h .build/libs .build/mz.h .build/mz_strm.h .build/mz_zip.h .build/mz_zip_rw.h $(SDK)/display.c $(SDK)/include/display.h $(SDK)/include/disc_hw.h Makefile | $(APP)
-	$(CC) $(ABI) -Os -Wall -Wextra -Werror -D_FILE_OFFSET_BITS=64 -DHAVE_STDINT_H -I.build -I$(SDK)/include \
-		app.c verify.c session.c squash.c $(SDK)/display.c -Wl,-rpath-link,$(LIB) -L$(LIB) -l:libdisc_hw.so.1 \
-		-l:libminizip.so.2.5 -l:libcrypto.so.1.1 -s -o $@
+$(APP)/$(NAME): app.c verify.c verify.h $(SHARED) $(HEADERS) .build/libs .build/recovery-id.h .build/mz.h .build/mz_strm.h .build/mz_zip.h .build/mz_zip_rw.h $(SDK)/include/disc_hw.h Makefile | $(APP)
+	$(CC) $(CFLAGS) -DHAVE_STDINT_H app.c verify.c $(SHARED) $(LDLIBS) \
+		-l:libdisc_hw.so.1 -l:libminizip.so.2.5 -s -o $@
 
-recovery/recovery-ui: recovery/recovery-ui.c $(SDK)/display.c $(SDK)/include/display.h Makefile
-	$(CC) $(ABI) -Os -Wall -Wextra -Werror -s -pthread -o $@ recovery/recovery-ui.c $(SDK)/display.c
+recovery/recovery-ui: recovery/recovery-ui.c $(SHARED) $(HEADERS) .build/libs Makefile
+	$(CC) $(CFLAGS) -s -o $@ recovery/recovery-ui.c $(SHARED) $(LDLIBS)
 
-$(APP)/$(RECOVERY): recovery/recovery-rootfs.squashfs recovery/recovery-ui | $(APP)
-	cp recovery/recovery-rootfs.squashfs $@
+.build/stock-recovery.squashfs: | .build
+	bash fetch-stock-recovery.sh .build
+
+recovery/$(RECOVERY): .build/stock-recovery.squashfs recovery/recovery-ui recovery/S98FIIO_recovery build-recovery.sh session.h
+	bash build-recovery.sh $< $@
+
+$(APP)/$(RECOVERY): recovery/$(RECOVERY) | $(APP)
+	cp $< $@
+
+.build/recovery-id.h: $(APP)/$(RECOVERY) | .build
+	digest=$$(sha256sum $<) && printf '#define PACKAGED_RECOVERY_SHA "%s"\n' "$${digest%% *}" > $@
+
+.build/test_image: tests/test_image.c squash.c image.h Makefile | .build
+	$(HOSTCC) $(HOSTFLAGS) $< -lcrypto -o $@
+
+.build/test_nand: tests/test_nand.c nand.c session.c device.c gpio.c squash.c $(HEADERS) Makefile | .build
+	$(HOSTCC) $(HOSTFLAGS) $< gpio.c squash.c -lcrypto -o $@
+
+.build/test_power: tests/test_power.c tests/power_lines.h device.c gpio.c device.h gpio.h session.h Makefile | .build
+	$(HOSTCC) $(HOSTFLAGS) $< -o $@
+
+test: .build/test_image .build/test_nand .build/test_power
+	.build/test_image
+	.build/test_nand
+	.build/test_power
 
 $(APP)/icon.png: icon.png | $(APP)
 	cp icon.png $@

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Fetch the latest official (encrypted) FiiO firmware from the firmware-archive
+# Fetch the supported official (encrypted) FiiO firmware from the firmware-archive
 # releases, extract the stock RECOVERY rootfs from it, and print the recovered
 # versions. Version-independent: the recovery OS version is read from the OTA
 # manifest inside the zip (recovery/ota_v<N>), not assumed.
@@ -21,20 +21,11 @@ mkdir -p "$OUT_DIR"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-# Resolve the latest release's encrypted (non-decrypted) firmware zip URL.
-echo "[+] Resolving latest release of $ARCHIVE_REPO" >&2
-ZIP_URL="$(gh api "repos/$ARCHIVE_REPO/releases/latest" \
-  --jq '.assets[] | select(.name | endswith(".zip")) | select(.name | endswith("_decrypted.zip") | not) | .browser_download_url' \
-  | head -n1)"
-if [ -z "$ZIP_URL" ]; then
-  echo "error: could not find an encrypted firmware zip in the latest release" >&2
-  exit 1
-fi
-ZIP_NAME="$(basename "$ZIP_URL")"
-echo "[+] Latest encrypted firmware: $ZIP_NAME" >&2
+# Pin the base; a future OTA may require different kernels, modules or layout.
+ZIP_NAME=SNOWSKY_DISC_update_20261216_v273.zip
 
 # Download it (gh handles redirects + auth-free public downloads).
-gh release download "$(echo "$ZIP_URL" | sed -E 's#.*/download/([^/]+)/.*#\1#')" \
+gh release download 2.73 \
   --repo "$ARCHIVE_REPO" --pattern "$ZIP_NAME" --dir "$WORK" --clobber
 ZIP_PATH="$WORK/$ZIP_NAME"
 if [ ! -f "$ZIP_PATH" ]; then

@@ -1,139 +1,504 @@
 #define _GNU_SOURCE
+#include <errno.h>
 #include <fcntl.h>
-#include <stdint.h>
+#include <limits.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
+#include "device.h"
+#include "nand.h"
 #include "session.h"
-#include "squash.h"
 
-/* The mtd helpers are FiiO's own /etc/ota_bin/ota_utils.sh (present in both
- * MainOS and recovery). We source it and call mtd_name_to_dev / mtd_write_str
- * rather than reimplementing the NAND ioctls. */
-#define OTA_UTILS "/etc/ota_bin/ota_utils.sh"
-#define FLAG_MAIN "ota:kernel"
+#define REQUEST STATE_DIR "/.disc-install"
 
-/* Resolve an mtd partition label (e.g. "rootfs2") to /dev/mtdN. */
-static const char *resolve_dev(const char *label, char *out, size_t out_len) {
-    char cmd[256];
-    snprintf(cmd, sizeof cmd, ". %s >/dev/null 2>&1; mtd_name_to_dev %s", OTA_UTILS, label);
-    FILE *p = popen(cmd, "r");
-    if (!p) return "Cannot run mtd helper";
-    if (!fgets(out, (int)out_len, p)) { pclose(p); return "Empty mtd helper"; }
-    int rc = pclose(p);
-    if (rc != 0) return "mtd label not found";
-    size_t n = strlen(out);
-    if (n && out[n - 1] == '\n') out[n - 1] = 0;
-    if (strncmp(out, "/dev/mtd", 8)) return "Bad mtd dev";
-    return NULL;
-}
+/* Same ABI on both sides. A torn or unknown request is never an instruction
+ * to flash, and the card cannot substitute a different selection on reboot. */
+struct request {
+    char magic[8];
+    uint64_t size;
+    unsigned char sha[SHA_LEN];
+    char path[160];
+    uint32_t state;
+    uint32_t backup_size;
+    unsigned char backup_sha[SHA_LEN];
+    unsigned char checksum[SHA_LEN];
+};
 
-/* Write a 256-byte, space-padded boot flag string to the ota partition, the
- * same way FiiO's mtd_write_str does (flash_erase + printf | nandwrite). */
-static const char *write_flag(const char *value) {
-    char cmd[512];
-    snprintf(cmd, sizeof cmd,
-             ". %s >/dev/null 2>&1; mtd_write_str ota %s", OTA_UTILS, value);
-    int rc = system(cmd);
-    if (rc != 0) return "Cannot write boot flag";
-    return NULL;
-}
-
-const char *inspect_image(const char *path, long long max_bytes, char digest[21]) {
-    return squashfs_check(path, max_bytes, digest);
-}
-
-/* Dump an mtd partition whole to a backup file. Uses nanddump (already part of
- * the device toolchain, same as the recovery readback verify). If the backup
- * file already exists it is kept untouched, so the earliest (stock) recovery
- * backup survives re-installs. Returns NULL on success, else a short reason. */
-const char *backup_partition(const char *label, const char *backup_path) {
-    struct stat st;
-    if (!stat(backup_path, &st)) return NULL; /* already backed up; keep it */
-    fprintf(stderr, "[backup] start label=%s path=%s\n", label, backup_path); fflush(stderr);
-    char dev[32];
-    const char *err = resolve_dev(label, dev, sizeof dev);
-    if (err) { fprintf(stderr, "[backup] resolve_dev failed: %s\n", err); fflush(stderr); return err; }
-    fprintf(stderr, "[backup] dev=%s\n", dev); fflush(stderr);
-    /* Partition size from sysfs, e.g. /sys/class/mtd/mtd4/size. */
-    char base[32];
-    snprintf(base, sizeof base, "/sys/class/mtd/%s/size", dev + strlen("/dev/"));
-    int fd = open(base, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) { fprintf(stderr, "[backup] cannot open %s\n", base); fflush(stderr); return "Cannot read mtd size"; }
-    char buf[32] = {0};
-    ssize_t n = read(fd, buf, sizeof buf - 1);
-    close(fd);
-    if (n <= 0) { fprintf(stderr, "[backup] empty size\n"); fflush(stderr); return "Empty mtd size"; }
-    long long size = atoll(buf);
-    if (size <= 0) { fprintf(stderr, "[backup] bad size\n"); fflush(stderr); return "Bad mtd size"; }
-    fprintf(stderr, "[backup] size=%lld running nanddump\n", size); fflush(stderr);
-    char cmd[512];
-    snprintf(cmd, sizeof cmd, "nanddump -a -f %s %s && sync", backup_path, dev);
-    int rc = system(cmd);
-    fprintf(stderr, "[backup] nanddump rc=%d\n", rc); fflush(stderr);
-    if (rc != 0) return "Backup dump failed";
-    if (stat(backup_path, &st) || !S_ISREG(st.st_mode) || st.st_size < size) {
-        fprintf(stderr, "[backup] incomplete\n"); fflush(stderr);
-        unlink(backup_path);
-        return "Backup incomplete";
+FILE *installer_log(void) {
+    static FILE *log;
+    if (!log) {
+        log = fopen(CARD "/disc-install.log", "a");
+        if (!log) log = fopen("/tmp/disc-install.log", "a");
+        if (log) setvbuf(log, NULL, _IONBF, 0);
     }
-    fprintf(stderr, "[backup] done size=%lld\n", (long long)st.st_size); fflush(stderr);
+    return log;
+}
+
+/* Optional single-file sha256sum output. A checksum on the same card can
+ * catch copy errors, not establish publisher identity. */
+static const char *check_checksum(const char *path, const unsigned char digest[SHA_LEN]) {
+    char sidecar[PATH_MAX];
+    int n = snprintf(sidecar, sizeof sidecar, "%s.sha256", path);
+    if (n < 0 || (size_t)n >= sizeof sidecar) return "Checksum path too long";
+    int fd = open(sidecar, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY);
+    if (fd < 0) return errno == ENOENT ? NULL : "Cannot open checksum";
+    struct stat st;
+    char line[64 + 2 + 2 + NAME_MAX + 3];
+    int ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= 64 &&
+             st.st_size < (off_t)sizeof line && read(fd, line, sizeof line) == st.st_size;
+    close(fd);
+    if (!ok || memchr(line, 0, st.st_size)) return "Invalid checksum file";
+    size_t len = st.st_size;
+    if (line[len - 1] == '\n') --len;
+    if (line[len - 1] == '\r') --len;
+    line[len] = 0;
+    if (len != 64) {
+        if (len <= 66 || line[64] != ' ' || (line[65] != ' ' && line[65] != '*'))
+            return "Invalid checksum file";
+        const char *name = line + 66, *base = strrchr(path, '/');
+        if (!strncmp(name, "./", 2)) name += 2;
+        if (strcmp(name, base ? base + 1 : path)) return "Wrong checksum filename";
+    }
+    char sha[65];
+    sha_text(digest, sha);
+    return strncasecmp(line, sha, 64) ? "Image SHA-256 mismatch" : NULL;
+}
+
+const char *open_main_image(struct image *img, const char *path) {
+    const char *err = image_open(img, path, MAIN_MAX);
+    if (err) return err;
+    err = check_checksum(path, img->sha);
+    if (err) {
+        close(img->fd);
+        img->fd = -1;
+    }
+    return err;
+}
+
+static int flush_dir(const char *path) {
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    int rc = fsync(fd);
+    if (!rc) rc = syncfs(fd);
+    close(fd);
+    return rc;
+}
+
+static int durable_close(int fd) {
+    int rc = fsync(fd);
+    return close(fd) || rc;
+}
+
+/* Only a canonical stock recovery 18 can be labelled stock. The previous
+ * app's whole-partition dumps are eligible only if the same prefix matches.
+ * Never restore unused trailing NAND blocks, OOB or a card's physical map. */
+static int stock_digest(const unsigned char digest[SHA_LEN]) {
+    char sha[65];
+    sha_text(digest, sha);
+    return !strcmp(sha, STOCK_SHA);
+}
+
+static const char *open_stock(struct image *img, const char *path) {
+    const char *err = image_open_backup(img, path, STOCK_SIZE);
+    if (err) return err;
+    if (stock_digest(img->sha)) return NULL;
+    close(img->fd);
+    return "Not stock recovery 18";
+}
+
+static const char *check_stock(const char *path) {
+    struct image img;
+    const char *err = open_stock(&img, path);
+    if (!err) close(img.fd);
+    return err;
+}
+
+/* The card may acquire a backup while we are reading NAND. Never replace
+ * it. Linux 4.4 FAT lacks RENAME_NOREPLACE, so reserve the empty name
+ * exclusively under the installer lock before publishing the verified file. */
+static int publish_backup(const char *tmp, const char *path) {
+    if (!renameat2(AT_FDCWD, tmp, AT_FDCWD, path, RENAME_NOREPLACE)) return 0;
+    if (errno != EINVAL && errno != EOPNOTSUPP && errno != ENOSYS) return -1;
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    int rc = rename(tmp, path);
+    int saved = errno;
+    if (rc) unlink(path);
+    close(fd);
+    errno = saved;
+    return rc;
+}
+
+static const char *preserve_stock(struct nand *target) {
+    struct stat st;
+    if (!lstat(BACKUP, &st)) {
+        FILE *log = installer_log();
+        if (log) fprintf(log, "Backup mtd4: preserving existing file\n");
+        return NULL; /* Validate only on explicit restore. */
+    }
+    if (errno != ENOENT) return "Cannot check backup";
+
+    /* Confirmation authorizes replacing a custom recovery, not treating it
+     * as a stock backup. Only a successful read can establish a mismatch. */
+    unsigned char digest[SHA_LEN];
+    const char *err = nand_backup_digest(target, STOCK_SIZE, digest);
+    if (err) return err;
+    int stock = stock_digest(digest);
+    FILE *log = installer_log();
+    if (log) {
+        char sha[65];
+        sha_text(digest, sha);
+        fprintf(log, "Backup mtd4: installed_sha256=%s stock_v18=%s\n", sha, stock ? "yes" : "no");
+    }
+    if (!stock) return NULL;
+
+    char tmp[] = CARD "/.recovery-backup.XXXXXX";
+    int fd = mkstemp(tmp);
+    if (fd < 0) return "Cannot create backup";
+    err = nand_backup(target, fd, STOCK_SIZE);
+    if (durable_close(fd) && !err) err = "Cannot sync backup";
+    if (!err) err = check_stock(tmp);
+    if (err || publish_backup(tmp, BACKUP)) {
+        if (!err && errno != EEXIST) err = "Cannot save backup";
+        unlink(tmp);
+        return err;
+    }
+    if (flush_dir(CARD)) return "Cannot sync card";
+    return check_stock(BACKUP);
+}
+
+/* A different installed OS gets a different file. Never replace a snapshot
+ * and never show one as a loose MainOS candidate in the card-root picker. */
+#define SNAPSHOT_PATH_SIZE (sizeof MAIN_BACKUPS + 64 + sizeof "/.squashfs")
+
+static void snapshot_path(const struct request *req, char path[SNAPSHOT_PATH_SIZE]) {
+    char sha[65];
+    sha_text(req->backup_sha, sha);
+    snprintf(path, SNAPSHOT_PATH_SIZE, MAIN_BACKUPS "/%s.squashfs", sha);
+}
+
+static const char *open_snapshot(const struct request *req, struct image *img) {
+    char path[SNAPSHOT_PATH_SIZE];
+    snapshot_path(req, path);
+    const char *err = image_open(img, path, req->backup_size);
+    if (err) return "Cannot read OS backup";
+    if (img->size != req->backup_size || memcmp(img->sha, req->backup_sha, SHA_LEN))
+        err = "OS backup SHA mismatch";
+    if (!err) err = image_check_header(img);
+    if (err) close(img->fd);
+    return err;
+}
+
+static const char *backup_main(struct nand *target, struct request *req) {
+    const char *err = nand_main_size(target, &req->backup_size);
+    if (!err) err = nand_backup_digest(target, req->backup_size, req->backup_sha);
+    if (err) return err;
+
+    char path[SNAPSHOT_PATH_SIZE];
+    snapshot_path(req, path);
+    fprintf(stderr, "Previous MainOS: %u bytes, %s\n", req->backup_size, path);
+    struct stat st;
+    if ((mkdir(MAIN_BACKUPS, 0755) && errno != EEXIST) ||
+        lstat(MAIN_BACKUPS, &st) || !S_ISDIR(st.st_mode)) return "Cannot create backup dir";
+    if (lstat(path, &st)) {
+        if (errno != ENOENT) return "Cannot check OS backup";
+        char tmp[] = MAIN_BACKUPS "/.saving-XXXXXX";
+        int fd = mkstemp(tmp);
+        if (fd < 0) return "Cannot create OS backup";
+        err = nand_backup(target, fd, req->backup_size);
+        if (durable_close(fd) && !err) err = "Cannot sync OS backup";
+        if (err || publish_backup(tmp, path)) {
+            if (!err && errno != EEXIST) err = "Cannot save OS backup";
+            unlink(tmp);
+            if (err) return err;
+        }
+    }
+    if (flush_dir(MAIN_BACKUPS) || flush_dir(CARD)) return "Cannot sync OS backup";
+    struct image saved;
+    err = open_snapshot(req, &saved);
+    if (!err) {
+        close(saved.fd);
+        fprintf(stderr, "Previous MainOS backup verified\n");
+    }
+    return err;
+}
+
+static int valid_path(const char *rel) {
+    const char *base = rel;
+    if (!strncmp(rel, APP_FOLDER "/", sizeof APP_FOLDER)) base += sizeof APP_FOLDER;
+    if (!*base || *base == '.' || strchr(base, '/') || strchr(base, '\\') ||
+        !strcasecmp(base, RECOVERY_IMG)) return 0;
+    const char *ext = strrchr(base, '.');
+    return ext && !strcasecmp(ext, ".squashfs");
+}
+
+static const char *make_request(struct request *req, const char *source, const struct image *img) {
+    memset(req, 0, sizeof *req);
+    memcpy(req->magic, "DISC-v2", 8);
+    req->state = READY;
+    req->size = img->size;
+    memcpy(req->sha, img->sha, SHA_LEN);
+    const char *base = strrchr(source, '/');
+    base = base ? base + 1 : source;
+    int n = snprintf(req->path, sizeof req->path, "%s%s",
+                     !strncmp(source, CARD "/", sizeof CARD) ? "" : APP_FOLDER "/", base);
+    if (n < 0 || (size_t)n >= sizeof req->path || !valid_path(req->path))
+        return "Invalid card path";
+    char path[sizeof CARD + sizeof req->path];
+    snprintf(path, sizeof path, CARD "/%s", req->path);
+    struct stat selected, staged, card;
+    if (fstat(img->fd, &selected) || lstat(path, &staged) || stat(CARD, &card) ||
+        !S_ISREG(staged.st_mode) || selected.st_dev != card.st_dev ||
+        staged.st_dev != selected.st_dev || staged.st_ino != selected.st_ino ||
+        staged.st_size != (off_t)img->size) return "Selected file changed";
     return NULL;
 }
 
-const char *flash_and_boot(const char *image, const char *label, const char *flag) {
-    char dev[32];
-    const char *err = resolve_dev(label, dev, sizeof dev);
-    if (err) { fprintf(stderr, "[flash] resolve_dev failed: %s\n", err); fflush(stderr); return err; }
-    long long size = 0;
+static int digest_request(const struct request *req, size_t length, unsigned char sha[SHA_LEN]) {
+    hash_ctx *hash = hash_begin();
+    if (!hash) return -1;
+    if (hash_update(hash, req, length)) {
+        hash_end(hash, NULL);
+        return -1;
+    }
+    return hash_end(hash, sha);
+}
+
+static enum install_state read_request(struct request *req) {
+    int fd = open(REQUEST, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return errno == ENOENT ? NO_REQUEST : INVALID_REQUEST;
     struct stat st;
-    if (stat(image, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) { fprintf(stderr, "[flash] bad image\n"); fflush(stderr); return "Bad image"; }
-    size = st.st_size;
-    fprintf(stderr, "[flash] dev=%s size=%lld erase+write\n", dev, size); fflush(stderr);
-    char cmd[1024];
-    /* Erase, then write the image, mirroring FiiO's ota_update_rootfs flow. */
-    snprintf(cmd, sizeof cmd,
-             ". %s >/dev/null 2>&1; flash_erase %s 0 0 && "
-             "nandwrite -m -p --input-size=%lld %s %s && sync",
-             OTA_UTILS, dev, size, dev, image);
-    int rc = system(cmd);
-    fprintf(stderr, "[flash] erase+write rc=%d\n", rc); fflush(stderr);
-    if (rc != 0) return "Flash write failed";
-    err = write_flag(flag);
-    fprintf(stderr, "[flash] write_flag rc=%s\n", err ? err : "ok"); fflush(stderr);
-    if (err) return err;
-    sync();
+    /* v1 ended after state, a 32-byte checksum and four alignment bytes.
+     * A legacy RUNNING install may already have destroyed its old OS. */
+    enum { V1_SIZE = 248 };
+    int ok = !fstat(fd, &st) && S_ISREG(st.st_mode) &&
+             (st.st_size == sizeof *req || st.st_size == V1_SIZE) &&
+             read(fd, req, sizeof *req) == st.st_size;
+    close(fd);
+    if (!ok) return INVALID_REQUEST;
+    int legacy = st.st_size == V1_SIZE;
+    size_t length = legacy ? offsetof(struct request, backup_size) : offsetof(struct request, checksum);
+    unsigned char sha[SHA_LEN];
+    if (memcmp(req->magic, legacy ? "DISC-v1" : "DISC-v2", 8) ||
+        req->size == 0 || req->size > MAIN_MAX ||
+        !memchr(req->path, 0, sizeof req->path) || !valid_path(req->path) ||
+        (req->state != READY && req->state != CHECKING && req->state != RUNNING) ||
+        digest_request(req, length, sha) ||
+        memcmp(sha, (unsigned char *)req + length, SHA_LEN)) return INVALID_REQUEST;
+    if (legacy) {
+        memcpy(req->magic, "DISC-v2", 8);
+        memset((unsigned char *)req + length, 0, sizeof *req - length);
+    }
+    if (req->backup_size && (req->state != RUNNING || req->backup_size % BLOCK_SIZE_BYTES ||
+                             req->backup_size > MAX_BLOCKS * BLOCK_SIZE_BYTES)) return INVALID_REQUEST;
+    return req->state;
+}
+
+enum install_state install_state(void) {
+    struct request req;
+    return read_request(&req);
+}
+
+int main_backup_sha(unsigned char sha[SHA_LEN]) {
+    struct request req;
+    if (read_request(&req) != RUNNING || !req.backup_size) return 0;
+    memcpy(sha, req.backup_sha, SHA_LEN);
+    return 1;
+}
+
+static const char *publish_request(struct request *req) {
+    if (digest_request(req, offsetof(struct request, checksum), req->checksum))
+        return "Cannot hash request";
+    char tmp[] = REQUEST ".XXXXXX";
+    int fd = mkstemp(tmp);
+    if (fd < 0) return "Cannot stage install";
+    ssize_t n = write(fd, req, sizeof *req);
+    if (durable_close(fd) || n != sizeof *req || rename(tmp, REQUEST)) {
+        unlink(tmp);
+        return "Cannot save request";
+    }
+    struct request stored;
+    if (flush_dir(STATE_DIR) || read_request(&stored) != req->state ||
+        memcmp(&stored, req, sizeof stored)) return "Request readback failed";
     return NULL;
 }
 
-/* Restore the stock recovery: erase rootfs2 and write back the raw mtd dump
- * saved by backup_partition, then flip the boot flag to MainOS. The dump is a
- * whole-partition image (nanddump -a), so it is written with --input-size to
- * cover the full partition. Returns NULL on success, else a short reason. */
-const char *restore_recovery(const char *backup_path) {
-    struct stat st;
-    if (stat(backup_path, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0)
-        return "No recovery backup";
-    char dev[32];
-    const char *err = resolve_dev("rootfs2", dev, sizeof dev);
-    if (err) { fprintf(stderr, "[restore] resolve_dev failed: %s\n", err); fflush(stderr); return err; }
-    fprintf(stderr, "[restore] dev=%s size=%lld erase+write\n", dev, (long long)st.st_size); fflush(stderr);
-    char cmd[1024];
-    snprintf(cmd, sizeof cmd,
-             ". %s >/dev/null 2>&1; flash_erase %s 0 0 && "
-             "nandwrite -m -p --input-size=%lld %s %s && sync",
-             OTA_UTILS, dev, (long long)st.st_size, dev, backup_path);
-    int rc = system(cmd);
-    fprintf(stderr, "[restore] erase+write rc=%d\n", rc); fflush(stderr);
-    if (rc != 0) return "Restore write failed";
-    err = write_flag(FLAG_MAIN);
-    fprintf(stderr, "[restore] write_flag rc=%s\n", err ? err : "ok"); fflush(stderr);
+static const char *clear_request(void) {
+    if (unlink(REQUEST) && errno != ENOENT) return "Cannot clear request";
+    return flush_dir(STATE_DIR) ? "Cannot sync userdata" : NULL;
+}
+
+/* MainOS holds the lock. Replacing recovery alone never arms an install or
+ * changes the boot selector, even if an old request was left behind. */
+static const char *replace_recovery(const struct image *recovery) {
+    struct nand *target = NULL;
+    const char *err = nand_open(&target, PART_RECOVERY, installer_log());
+    if (!err) err = nand_fits(target, recovery->size);
+    if (!err) err = preserve_stock(target);
+    if (!err) err = clear_request();
+    if (!err) err = check_power();
+    if (!err) err = nand_flash(target, recovery, NULL, NULL);
+    nand_close(target);
+    return err;
+}
+
+const char *reinstall_recovery(const struct image *recovery) {
+    const char *err = device_lock(0);
     if (err) return err;
-    sync();
-    return NULL;
+    err = check_power();
+    if (!err) err = replace_recovery(recovery);
+    device_unlock();
+    return err;
+}
+
+const char *prepare_install(const char *source, const struct image *payload,
+                            const struct image *recovery) {
+    struct request req;
+    struct nand *ota = NULL;
+    const char *err = device_lock(0);
+    if (err) return err;
+    err = make_request(&req, source, payload);
+    if (!err) err = check_power();
+    if (!err) err = nand_preflight_main(payload->size);
+    if (!err) err = nand_open(&ota, PART_OTA, installer_log());
+    if (!err) err = replace_recovery(recovery);
+    if (!err) err = make_request(&req, source, payload);
+    if (!err) err = check_power();
+    if (!err) {
+        err = publish_request(&req);
+        if (!err) err = nand_flag(ota, 1);
+        if (err && clear_request()) err = "Check pending install";
+    }
+    nand_close(ota);
+    device_unlock();
+    return err;
+}
+
+const char *restore_recovery(void) {
+    struct image img;
+    struct nand *target = NULL, *ota = NULL;
+    const char *err = device_lock(0);
+    if (err) return err;
+    err = open_stock(&img, BACKUP);
+    if (!err) {
+        err = nand_open(&ota, PART_OTA, installer_log());
+        if (!err) err = nand_open(&target, PART_RECOVERY, installer_log());
+        if (!err) err = nand_fits(target, img.size);
+        if (!err) err = clear_request();
+        if (!err) err = check_power();
+        if (!err) err = nand_flash(target, &img, NULL, NULL);
+        if (!err) err = check_power();
+        if (!err) err = nand_flag(ota, 0);
+        close(img.fd);
+    }
+    if (target) nand_close(target);
+    if (ota) nand_close(ota);
+    device_unlock();
+    return err;
+}
+
+/* Recovery holds the device lock. Never switch to a possibly partial MainOS,
+ * including after a retry that failed earlier than the original attempt. */
+const char *cancel_install(void) {
+    enum install_state state = install_state();
+    if (state != CHECKING && state != READY) return "Cannot confirm safe return";
+    struct nand *ota = NULL;
+    const char *err = nand_open(&ota, PART_OTA, stderr);
+    if (!err) err = check_power();
+    if (!err) err = nand_flag(ota, 0);
+    if (!err) err = clear_request();
+    nand_close(ota);
+    return err;
+}
+
+/* Even a failed erase can have changed NAND. Persist and read back RUNNING
+ * before issuing it, including on retries after an uncertain earlier sync. */
+static const char *begin_main_erase(void *context) {
+    struct request *req = context;
+    const char *err = check_power();
+    if (err) return err;
+    req->state = RUNNING;
+    err = publish_request(req);
+    fprintf(stderr, "MainOS first erase checkpoint: %s\n", err ? err : "RUNNING persisted");
+    return err;
+}
+
+/* Recovery holds device_lock(1) throughout. A replacement never changes
+ * the original durable request: after interruption, consent is needed again. */
+const char *install_main(struct retry_image *retry, const char *(*mount_card)(void)) {
+    struct request req;
+    enum install_state state = read_request(&req);
+    int restore = retry && retry->action == RESTORE_PREVIOUS;
+    if (restore && (state != RUNNING || !req.backup_size ||
+                    memcmp(retry->sha, req.backup_sha, SHA_LEN))) return "Restore not armed";
+    if (state == READY) {
+        req.state = CHECKING;
+        const char *err = publish_request(&req);
+        if (err) return err;
+    } else if (!retry || (state != CHECKING && state != RUNNING)) {
+        return "No armed install";
+    }
+    const char *err = mount_card();
+    if (err) return err;
+    fprintf(stderr, "MainOS: state=%s action=%s pinned_bytes=%llu backup_bytes=%u\n",
+            state == RUNNING ? "running" : state == CHECKING ? "checking" : "ready",
+            restore ? "restore" : !retry ? "install" :
+            retry->action == APPROVED_REPLACEMENT ? "replacement" : "retry",
+            (unsigned long long)req.size, req.backup_size);
+    int replacement = 0;
+    if (state == RUNNING && !restore) {
+        struct stat st;
+        if (!lstat(CARD "/" RETRY_IMG, &st)) {
+            if (!S_ISREG(st.st_mode)) return "Invalid retry file";
+            replacement = 1;
+        } else if (errno != ENOENT || retry->action == APPROVED_REPLACEMENT) {
+            return "Cannot find " RETRY_IMG;
+        }
+    }
+    struct image img;
+    if (restore) {
+        fprintf(stderr, "Restoring previous MainOS\n");
+        err = open_snapshot(&req, &img);
+    } else {
+        char path[sizeof CARD + sizeof req.path];
+        snprintf(path, sizeof path, CARD "/%s", replacement ? RETRY_IMG : req.path);
+        fprintf(stderr, "Checking %s\n", path);
+        err = open_main_image(&img, path);
+    }
+    if (err) return err;
+    int changed = !restore && (img.size != req.size || memcmp(img.sha, req.sha, SHA_LEN));
+    if (changed && !replacement) err = "Image changed on SD";
+    if (!err && !restore) err = image_check_header(&img);
+    if (!err && replacement && retry->action == APPROVED_REPLACEMENT &&
+        memcmp(img.sha, retry->sha, SHA_LEN)) err = "Retry image changed";
+    struct nand *target = NULL, *ota = NULL;
+    if (!err) err = nand_open(&ota, PART_OTA, stderr);
+    if (!err) err = nand_open(&target, PART_MAIN, stderr);
+    if (!err) err = nand_fits(target, img.size);
+    if (!err) err = check_power();
+    if (!err && replacement && changed && retry->action != APPROVED_REPLACEMENT) {
+        memcpy(retry->sha, img.sha, SHA_LEN);
+        retry->action = REVIEW_REPLACEMENT;
+        err = "New image needs approval";
+    }
+    /* Never snapshot a potentially partial OS. Persist the verified backup
+     * identity together with RUNNING in the first-erase checkpoint. */
+    if (!err && state != RUNNING) err = backup_main(target, &req);
+    if (!err) err = nand_flash(target, &img, begin_main_erase, &req);
+    nand_close(target);
+    /* Restores and replacements must also pass the boot-file probe on
+     * the installed device, after releasing the exclusive NAND handle. */
+    if (!err && (restore || changed)) err = image_check_written_main();
+    if (!err) err = check_power();
+    if (!err) err = nand_flag(ota, 0);
+    if (!err) err = clear_request();
+    nand_close(ota);
+    close(img.fd);
+    return err;
 }
 
 int is_zip(const char *path) {

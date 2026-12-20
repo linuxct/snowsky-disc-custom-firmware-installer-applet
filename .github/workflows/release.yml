@@ -34,7 +34,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y squashfs-tools zip unzip gh python3-pip
+          sudo apt-get install -y squashfs-tools zip unzip gh python3-pip libssl-dev linux-libc-dev
 
       - name: Install Ingenic MIPS toolchain
         working-directory: ${{ runner.temp }}
@@ -67,36 +67,26 @@ jobs:
           touch .build/libs
           ls .build/usr/lib
 
-      - name: Fetch stock recovery from the latest official OTA
+      - name: Fetch stock recovery from the supported official OTA
         id: recovery
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Downloads the latest encrypted (non-decrypted) firmware, decrypts the
-          # recovery component with the FiiO OTA password, and writes the stock
-          # recovery squashfs. Version-independent: the recovery OS version is read
-          # from the OTA manifest, not assumed.
-          out="$PWD/.ci-recovery"
+          out="$PWD/.build"
           mkdir -p "$out"
-          mapfile -t kv < <(bash fetch-stock-recovery.sh "$out")
+          bash fetch-stock-recovery.sh "$out" > "$out/recovery.env"
+          mapfile -t kv < "$out/recovery.env"
           for line in "${kv[@]}"; do
             case "$line" in
               RECOVERY_VERSION=*) echo "recovery_version=${line#RECOVERY_VERSION=}" >> "$GITHUB_OUTPUT" ;;
               RECOVERY_SHA256=*)  echo "recovery_sha256=${line#RECOVERY_SHA256=}"  >> "$GITHUB_OUTPUT" ;;
             esac
           done
-          echo "recovery_image=$out/stock-recovery.squashfs" >> "$GITHUB_OUTPUT"
           # Record the firmware-archive release tag the recovery came from.
-          tag="$(gh api repos/linuxct/snowsky-disc-firmware-archive/releases/latest --jq .tag_name)"
-          echo "firmware_tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "Fetched stock recovery from firmware $tag: sha=$(sha256sum "$out/stock-recovery.squashfs" | awk '{print $1}')"
+          echo "firmware_tag=2.73" >> "$GITHUB_OUTPUT"
 
-      - name: Build the custom recovery image
-        run: |
-          # Build the recovery UI first, then overlay it onto the stock recovery.
-          make recovery/recovery-ui
-          bash build-recovery.sh "${{ steps.recovery.outputs.recovery_image }}" \
-            recovery/recovery-rootfs.squashfs "${{ steps.recovery.outputs.recovery_sha256 }}"
+      - name: Run host safety tests
+        run: make test
 
       - name: Build and verify the installer app + zip
         run: |
@@ -176,7 +166,7 @@ jobs:
           TITLE="Disc CFW Installer $TAG (based on recovery v$RECOVERY_VERSION, firmware $FIRMWARE_TAG)"
           {
             printf 'Custom firmware installer applet %s.\n\n' "$TAG"
-            printf 'Built against the stock recovery extracted from the latest official Snowsky Disc OTA:\n\n'
+            printf 'Built against stock recovery from the supported Snowsky Disc OTA:\n\n'
             printf -- '- Stock recovery version: **v%s**\n' "$RECOVERY_VERSION"
             printf -- '- Source firmware release: **%s** (linuxct/snowsky-disc-firmware-archive)\n' "$FIRMWARE_TAG"
             printf -- '- Stock recovery SHA-256: `%s`\n\n' "$RECOVERY_SHA"

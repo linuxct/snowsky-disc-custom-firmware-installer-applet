@@ -1,0 +1,1111 @@
+#define _GNU_SOURCE
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/fs.h>
+#include <linux/major.h>
+#include <linux/i2c.h>
+#include <linux/i2c-dev.h>
+#include <mtd/mtd-user.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <sys/vfs.h>
+#include <unistd.h>
+#include "../image.h"
+#include "../nand.h"
+
+/* Substitute only the device/file boundary. No path in the NAND implementation
+ * reaches a host device, even when the tests run as root. */
+static FILE *sim_fopen(const char *, const char *);
+static int sim_open(const char *, int);
+static int sim_close(int);
+static int sim_fstat(int, struct stat *);
+static int sim_ioctl(int, unsigned long, void *);
+static ssize_t sim_pread(int, void *, size_t, off_t);
+static ssize_t sim_pwrite(int, const void *, size_t, off_t);
+static ssize_t sim_write(int, const void *, size_t);
+#define fopen sim_fopen
+#define open sim_open
+#define close sim_close
+#define fstat sim_fstat
+#define ioctl sim_ioctl
+#define pread sim_pread
+#define pwrite sim_pwrite
+#define write sim_write
+#include "../nand.c"
+#undef fopen
+#undef open
+#undef close
+#undef fstat
+#undef ioctl
+#undef pread
+#undef pwrite
+#undef write
+
+#define B BLOCK_SIZE_BYTES
+#define IMAGE_BYTES (2 * B + 17)
+#define TABLE "dev:    size   erasesize  name\n" \
+              "mtd2: 08000000 00020000 \"rootfs\"\n" \
+              "mtd4: 01900000 00020000 \"rootfs2\"\n" \
+              "mtd5: 00100000 00020000 \"ota\"\n"
+
+/* Full-size bad-block tables; only the first few blocks need backing data. */
+enum fault {
+    OK, MOUNTED, WRONG_RAW, WRONG_VIEW, NO_WRITE, NOT_NAND, WRONG_SIZE, WRONG_PAGE,
+    WRONG_ERASE, NO_INFO, NO_MAP, NO_STATS, FLUSH_ERROR, SHORT_READ, CORRECTED,
+    FAILED_READ, FAILED_VERIFY, VERIFY_ECC_ONCE, LOST_STATS, BAD_ON_ERASE, BAD_ON_READBACK,
+    ERASE_ERROR, SHORT_ONCE, SHORT_PROGRAM, CORRUPT_PROGRAM, LOGICAL_SWAP,
+    LOGICAL_DAMAGE, DAMAGE_AFTER_WRITE, LOGICAL_SHORT, LOGICAL_ECC, MAP_CHANGED, OUTPUT_FULL,
+    MEDIA_DAMAGE, DIAGNOSTIC_ECC, DIRECT_UNAVAILABLE
+};
+
+static struct disk {
+    unsigned char bad[MAX_BLOCKS], data[7][B];
+    unsigned erases[7], programs[7], logical_reads, flushes;
+    int raw_open, view_open, direct, cached;
+    unsigned char first_page[4096];
+    struct mtd_ecc_stats ecc;
+} root, ota;
+static enum fault fault;
+static unsigned affected;
+static int probe;
+static unsigned main_opens;
+static void check_erase_record(void);
+static const char *table;
+static unsigned char input[IMAGE_BYTES], output[IMAGE_BYTES];
+static size_t output_size;
+static struct image img;
+
+static void reset(void) {
+    assert(!root.raw_open && !ota.raw_open && !root.view_open);
+    memset(&root, 0, sizeof root);
+    memset(&ota, 0, sizeof ota);
+    fault = OK;
+    affected = 1;
+    table = TABLE;
+    main_opens = 0;
+    output_size = 0;
+}
+
+static FILE *sim_fopen(const char *path, const char *mode) {
+    assert(mode[0] == 'r');
+    const char *text;
+    if (!strcmp(path, "/proc/mtd")) text = table;
+    else if (!strcmp(path, "/sys/block/mtdblock_bbt_ro2/dev")) text = "240:2\n";
+    else if (!strcmp(path, "/sys/block/mtdblock_bbt_ro4/dev")) text = "240:4\n";
+    else abort();
+    return fmemopen((void *)text, strlen(text), "r");
+}
+
+/* Raw handles use the MTD index; boot-view handles use index + 10. */
+static int sim_open(const char *path, int flags) {
+    unsigned i;
+    if (sscanf(path, "/dev/mtdblock_bbt_ro%u", &i) == 1) {
+        assert(!probe && (i == 2 || i == 4) && !root.view_open);
+        assert((flags & O_EXCL) && (flags & O_ACCMODE) == O_RDONLY);
+        if (fault == MOUNTED) return -1;
+        root.direct = flags & O_DIRECT;
+        return root.view_open = 10 + i;
+    }
+    assert(sscanf(path, "/dev/mtd%u", &i) == 1 && (i == 2 || i == 4 || i == 5));
+    if (i == 2) ++main_opens;
+    if (probe || (i == 2 && !root.view_open)) assert((flags & O_ACCMODE) == O_RDONLY);
+    else assert((flags & O_ACCMODE) == O_RDWR);
+    struct disk *d = i == 5 ? &ota : &root;
+    assert(!d->raw_open);
+    return d->raw_open = i;
+}
+
+static int sim_close(int fd) {
+    if (fd == root.view_open) root.view_open = root.cached = 0;
+    else if (fd == root.raw_open) root.raw_open = 0;
+    else if (fd == ota.raw_open) ota.raw_open = 0;
+    else abort();
+    return 0;
+}
+
+static int sim_fstat(int fd, struct stat *st) {
+    if (fd == root.view_open) {
+        st->st_mode = S_IFBLK;
+        st->st_rdev = makedev(240, fault == WRONG_VIEW ? 0 : fd - 10);
+    } else {
+        st->st_mode = S_IFCHR;
+        st->st_rdev = makedev(90, fault == WRONG_RAW ? 0 : 2 * fd);
+    }
+    return 0;
+}
+
+static int sim_ioctl(int fd, unsigned long op, void *arg) {
+    if (op == BLKFLSBUF) {
+        assert(fd == root.view_open && !probe);
+        ++root.flushes;
+        return fault == FLUSH_ERROR ? -1 : 0;
+    }
+    struct disk *d = fd == 5 ? &ota : &root;
+    assert(fd == d->raw_open);
+    unsigned blocks = fd == 2 ? 1024 : fd == 4 ? 200 : 8;
+    switch (op) {
+    case MEMGETINFO:
+        *(struct mtd_info_user *)arg = (struct mtd_info_user){
+            .type = fault == NOT_NAND ? MTD_NORFLASH : MTD_NANDFLASH,
+            .flags = fault == NO_WRITE ? 0 : MTD_WRITEABLE,
+            .size = fault == WRONG_SIZE ? B : blocks * B,
+            .writesize = fault == WRONG_PAGE ? 4096 : 2048,
+            .erasesize = fault == WRONG_ERASE ? B / 2 : B,
+        };
+        return fault == NO_INFO ? -1 : 0;
+    case MEMGETBADBLOCK: {
+        loff_t pos = *(loff_t *)arg;
+        assert(pos >= 0 && pos % B == 0 && pos / B < blocks);
+        return fault == NO_MAP ? -1 : d->bad[pos / B];
+    }
+    case ECCGETSTATS:
+        if (fault == NO_STATS) return -1;
+        *(struct mtd_ecc_stats *)arg = d->ecc;
+        return 0;
+    case MEMERASE: {
+        struct erase_info_user *e = arg;
+        unsigned b = e->start / B;
+        assert(!probe && e->length == B && e->start % B == 0 && b < 7 && !d->bad[b]);
+        assert(fd != 5 || b == 0);
+        if (fd == 2) check_erase_record();
+        ++d->erases[b];
+        if (b == affected && fault == ERASE_ERROR) return -1;
+        memset(d->data[b], 0xff, B);
+        if (b == affected && fault == BAD_ON_ERASE) d->bad[b] = 1;
+        return 0;
+    }
+    default: abort(); /* Includes any attempt to mark a block bad. */
+    }
+}
+
+static ssize_t sim_pwrite(int fd, const void *buf, size_t len, off_t pos) {
+    struct disk *d = fd == 5 ? &ota : &root;
+    unsigned b = pos / B;
+    assert(!probe && fd == d->raw_open && b < 7 && pos % B == 0 && !d->bad[b]);
+    assert(fd == 5 ? (len == 2048 && !b) : len == B);
+    assert(++d->programs[b] <= d->erases[b]);
+    if (b == affected && (fault == SHORT_PROGRAM || fault == SHORT_ONCE)) {
+        len /= 2;
+        if (fault == SHORT_ONCE) fault = OK;
+    }
+    memcpy(d->data[b], buf, len);
+    if (b == affected && fault == CORRUPT_PROGRAM) d->data[b][len / 2] ^= 1;
+    return len;
+}
+
+static ssize_t sim_pread(int fd, void *buf, size_t len, off_t pos) {
+    struct disk *d = fd == 5 ? &ota : &root;
+    unsigned b = pos / B;
+    assert(!probe && pos % B == 0 && len == (fd == 5 ? 2048 : B));
+    if (fd == root.view_open) {
+        ++root.logical_reads;
+        if (root.direct && (fault == DIRECT_UNAVAILABLE || (uintptr_t)buf % 4096 ||
+                            pos % 4096 || len % 4096)) {
+            errno = EINVAL;
+            return -1;
+        }
+        if (b == affected) {
+            if (fault == LOGICAL_SWAP) ++b;
+            if (fault == LOGICAL_SHORT) return 0;
+            if (fault == LOGICAL_ECC) ++root.ecc.failed;
+            if (fault == MAP_CHANGED) root.bad[MAX_BLOCKS - 1] = 1;
+        }
+        /* Independent boot mapping, not the writer's map. */
+        for (unsigned p = 0; p <= b && p < 7; ++p) b += root.bad[p];
+    } else {
+        assert(fd == d->raw_open && b < 7 && !d->bad[b]);
+        if (b == affected) {
+            if (fault == SHORT_READ) return len - 1;
+            if (fault == CORRECTED) ++d->ecc.corrected;
+            if (fault == FAILED_READ || (fault == FAILED_VERIFY && d->programs[b])) ++d->ecc.failed;
+            if (fault == VERIFY_ECC_ONCE && d->programs[b]) {
+                ++d->ecc.failed;
+                fault = OK;
+            }
+            if (fault == LOST_STATS) fault = NO_STATS;
+            if (fault == BAD_ON_READBACK && d->programs[b]) d->bad[b] = 1;
+        }
+    }
+    assert(b < 7);
+    if (fd == root.view_open && pos / B == affected && fault == MEDIA_DAMAGE)
+        d->data[b][0] ^= 1;
+    memcpy(buf, d->data[b], len);
+    /* DISC blktrans returns success on BLKFLSBUF without discarding the
+     * cached page. A raw write changes only the underlying medium. */
+    if (fd == root.view_open && !root.direct && !pos) {
+        if (root.cached) memcpy(buf, root.first_page, sizeof root.first_page);
+        else {
+            memcpy(root.first_page, buf, sizeof root.first_page);
+            root.cached = 1;
+        }
+    }
+    if (fd == root.view_open && pos / B == affected && fault == DIAGNOSTIC_ECC) {
+        ((unsigned char *)buf)[0] ^= 1;
+        fault = FAILED_READ;
+    }
+    if (fd == root.view_open && pos / B == affected &&
+        (fault == LOGICAL_DAMAGE || (fault == DAMAGE_AFTER_WRITE && root.programs[0])))
+        ((unsigned char *)buf)[len / 2] ^= 1;
+    return len;
+}
+
+static ssize_t sim_write(int fd, const void *buf, size_t len) {
+    if (fd != 42) {
+        if (fault == OUTPUT_FULL && lseek(fd, 0, SEEK_CUR) > 0) return -1;
+        return write(fd, buf, len);
+    }
+    assert(output_size + len <= sizeof output);
+    if (fault == OUTPUT_FULL && output_size) return -1;
+    if (len > 8192) len = 8192;
+    memcpy(output + output_size, buf, len);
+    output_size += len;
+    return len;
+}
+
+static void test_preflight(void) {
+    struct nand *n;
+    const enum fault errors[] = {MOUNTED, WRONG_RAW, WRONG_VIEW, NO_WRITE, NOT_NAND,
+        WRONG_SIZE, WRONG_PAGE, WRONG_ERASE, NO_INFO, NO_MAP, NO_STATS, FLUSH_ERROR};
+    for (unsigned i = 0; i < sizeof errors / sizeof *errors; ++i) {
+        reset();
+        fault = errors[i];
+        assert(nand_open(&n, PART_MAIN, NULL) && !n);
+    }
+    reset();
+    table = "mtd2: 08000000 00020000 \"rootfs2\"\n";
+    assert(nand_open(&n, PART_MAIN, NULL));
+    table = "mtd3: 08000000 00020000 \"rootfs\"\n";
+    assert(nand_open(&n, PART_MAIN, NULL));
+    table = TABLE "mtd7: 08000000 00020000 \"rootfs\"\n";
+    assert(nand_open(&n, PART_MAIN, NULL));
+    reset();
+    probe = 1;
+    root.bad[1000] = 1;
+    assert(!nand_preflight_main(1023 * B));
+    assert(nand_preflight_main(1023 * B + 1));
+    probe = 0;
+    memset(root.bad + 2, 1, sizeof root.bad - 2);
+    assert(!nand_open(&n, PART_RECOVERY, NULL));
+    assert(!nand_fits(n, 2 * B) && nand_fits(n, 0) && nand_fits(n, UINT64_MAX));
+    assert(nand_flash(n, &img, NULL, NULL) && !root.erases[0]);
+    assert(nand_backup(n, 42, img.size) && !output_size);
+    nand_close(n);
+}
+
+static void test_mapping(void) {
+    reset();
+    struct nand *n, *flag;
+    root.bad[0] = root.bad[2] = root.bad[3] = 1;
+    assert(!nand_open(&n, PART_RECOVERY, NULL));
+    assert(!nand_open(&flag, PART_OTA, NULL));
+    assert(!nand_flash(n, &img, NULL, NULL));
+    assert(!memcmp(root.data[1], input, B) && !memcmp(root.data[4], input + B, B));
+    assert(!memcmp(root.data[5], input + 2 * B, 17));
+    for (unsigned i = 17; i < B; ++i) assert(root.data[5][i] == 0xff);
+    assert(!root.erases[6] && !ota.erases[0]);
+    assert(!nand_backup(n, 42, img.size) && output_size == img.size);
+    assert(!memcmp(input, output, output_size));
+    assert(!nand_flash(n, &img, NULL, NULL));
+    assert(root.erases[1] == 1 && root.erases[4] == 1 && root.erases[5] == 1);
+    fault = CORRECTED;
+    assert(!nand_flash(n, &img, NULL, NULL) && root.erases[1] == 2);
+    fault = OK;
+    assert(!nand_flag(flag, 1));
+    root.bad[3] = 0;
+    assert(nand_flash(n, &img, NULL, NULL) && !root.erases[3]);
+    nand_close(flag);
+    nand_close(n);
+}
+
+static const char *checkpoint(void *arg) {
+    unsigned *count = arg;
+    if (!count) return "Checkpoint failed";
+    ++*count;
+    return NULL;
+}
+
+static void test_interruptions(int mutator) {
+    struct nand *n;
+    reset();
+    assert(!nand_open(&n, PART_MAIN, NULL));
+    unsigned starts = 0;
+    assert(nand_flash(n, &img, NULL, NULL) && !root.erases[0]);
+    assert(nand_flash(n, &img, checkpoint, NULL) && !root.erases[0]);
+    unsigned char changed = input[B] ^ 1;
+    assert(pwrite(mutator, &changed, 1, B) == 1);
+    assert(nand_flash(n, &img, checkpoint, &starts) && root.programs[0] && !root.erases[1]);
+    assert(starts == 1);
+    assert(pwrite(mutator, input + B, 1, B) == 1);
+    fault = SHORT_ONCE;
+    assert(!nand_flash(n, &img, checkpoint, &starts) && starts == 2);
+    assert(!nand_flash(n, &img, checkpoint, &starts) && starts == 2);
+    assert(root.erases[0] == 1 && root.erases[1] == 2 && root.erases[2] == 1);
+    nand_close(n);
+
+    const enum fault faults[] = {SHORT_READ, FAILED_READ, FAILED_VERIFY, LOST_STATS,
+        BAD_ON_ERASE, BAD_ON_READBACK, ERASE_ERROR, SHORT_PROGRAM, CORRUPT_PROGRAM};
+    for (unsigned i = 0; i < sizeof faults / sizeof *faults; ++i) {
+        reset();
+        assert(!nand_open(&n, PART_MAIN, NULL));
+        fault = faults[i];
+        assert(nand_flash(n, &img, checkpoint, &starts) && root.programs[0] == 1 && !root.erases[2]);
+        if (fault == FAILED_VERIFY) assert(root.programs[1] == 3);
+        assert(root.erases[1] <= 3 && root.logical_reads == 1); /* Direct I/O preflight only. */
+        if (fault == SHORT_READ || fault == FAILED_READ || fault == NO_STATS) assert(!root.erases[1]);
+        if (fault == BAD_ON_ERASE) assert(!root.programs[1]);
+        nand_close(n);
+    }
+}
+
+static void test_verification(void) {
+    unsigned starts = 0;
+    const enum fault faults[] = {LOGICAL_SWAP, LOGICAL_DAMAGE, LOGICAL_SHORT, LOGICAL_ECC,
+                                 MAP_CHANGED, FLUSH_ERROR};
+    struct nand *n;
+    for (unsigned i = 0; i < sizeof faults / sizeof *faults; ++i) {
+        reset();
+        assert(!nand_open(&n, PART_MAIN, NULL));
+        fault = faults[i];
+        assert(nand_flash(n, &img, checkpoint, &starts) && root.programs[2] == 1);
+        root.bad[MAX_BLOCKS - 1] = 0;
+        assert(nand_backup(n, 42, img.size));
+        nand_close(n);
+    }
+    reset();
+    assert(!nand_open(&n, PART_MAIN, NULL));
+    root.bad[1] = 1;
+    assert(nand_flash(n, &img, checkpoint, &starts) && !root.erases[0]);
+    root.bad[1] = 0;
+    img.sha[0] ^= 1;
+    assert(nand_flash(n, &img, checkpoint, &starts) && root.logical_reads == 4);
+    img.sha[0] ^= 1;
+    fault = OUTPUT_FULL;
+    assert(nand_backup(n, 42, img.size) && output_size < img.size);
+    fault = FAILED_READ;
+    output_size = 0;
+    assert(nand_backup(n, 42, img.size) && output_size == B);
+    nand_close(n);
+}
+
+static void test_backup_then_flash(enum partition part) {
+    reset();
+    unsigned starts = 0;
+    struct nand *n;
+    unsigned char sha[SHA_LEN], saved[SHA_LEN];
+    root.bad[0] = 1;
+    assert(!nand_open(&n, part, NULL));
+    assert(!nand_backup_digest(n, img.size, sha));
+    assert(!nand_backup(n, 42, img.size));
+    assert(output_size == img.size && !hash_block(output, output_size, saved));
+    assert(!memcmp(sha, saved, SHA_LEN) && memcmp(sha, img.sha, SHA_LEN));
+    assert(!nand_flash(n, &img, checkpoint, &starts));
+    assert(!memcmp(root.data[1], input, B) && starts == 1);
+    nand_close(n);
+    assert(!nand_open(&n, part, NULL));
+    assert(!nand_flash(n, &img, checkpoint, &starts));
+    assert(root.erases[1] == 1 && root.erases[2] == 1 && root.erases[3] == 1 && starts == 1);
+    nand_close(n);
+
+    reset();
+    assert(!nand_open(&n, part, NULL));
+    fault = DIRECT_UNAVAILABLE;
+    assert(nand_flash(n, &img, checkpoint, &starts) && !root.erases[0] && starts == 1);
+    nand_close(n);
+}
+
+static void test_mismatch_log(enum partition part, enum fault damage) {
+    reset();
+    struct nand *n;
+    unsigned starts = 0;
+    FILE *log = tmpfile();
+    assert(log);
+    /* The first bad block must not obscure the physical location. */
+    if (damage != DIAGNOSTIC_ECC) root.bad[0] = 1;
+    assert(!nand_open(&n, part, log));
+    fault = damage;
+    const char *err = nand_flash(n, &img, checkpoint, &starts);
+    assert(err && !strcmp(err, "NAND boot view SHA mismatch"));
+    assert(starts == 1 && !ota.erases[0]);
+    nand_close(n);
+    char text[2048], expected_block[65], actual_block[65], actual_image[65], full[65];
+    unsigned char sha[SHA_LEN];
+    memcpy(output, input, sizeof input);
+    output[B + (damage == LOGICAL_DAMAGE ? B / 2 : 0)] ^= 1;
+    sha_text(img.blocks[1], expected_block);
+    sha_text(img.sha, full);
+    assert(!hash_block(output + B, B, sha));
+    sha_text(sha, actual_block);
+    assert(!hash_block(output, sizeof input, sha));
+    sha_text(sha, actual_image);
+    rewind(log);
+    size_t bytes = fread(text, 1, sizeof text - 1, log);
+    text[bytes] = 0;
+    assert(!fclose(log));
+    assert(strstr(text, part == PART_MAIN ? "Mismatch mtd2:" : "Mismatch mtd4:"));
+    assert(strstr(text, damage == DIAGNOSTIC_ECC ? "logical=1 physical=1" : "logical=1 physical=2"));
+    assert(strstr(text, expected_block) && strstr(text, actual_block));
+    assert(strstr(text, full) && strstr(text, actual_image));
+    assert(strstr(text, "mismatched_blocks=1") && strstr(text, "result=NAND boot view SHA mismatch"));
+    if (damage == DIAGNOSTIC_ECC) {
+        assert(strstr(text, "stage=diagnostic via=raw") && strstr(text, "ecc_failed=1"));
+        assert(!strstr(text, "raw_matches="));
+    } else {
+        assert(strstr(text, damage == MEDIA_DAMAGE ? "raw_matches=boot" : "raw_matches=source"));
+        char raw[80];
+        snprintf(raw, sizeof raw, "raw_sha256=%s", damage == MEDIA_DAMAGE ? actual_block : expected_block);
+        assert(strstr(text, raw));
+    }
+}
+
+static void test_flag(void) {
+    reset();
+    struct nand *n;
+    ota.bad[0] = 1;
+    assert(nand_open(&n, PART_OTA, NULL));
+    ota.bad[0] = 0;
+    ota.bad[1] = 1;
+    assert(!nand_open(&n, PART_OTA, NULL));
+    assert(nand_flash(n, &img, NULL, NULL) && nand_backup(n, 42, img.size));
+    ota.bad[0] = 1;
+    assert(nand_flag(n, 1) && !ota.erases[0]);
+    ota.bad[0] = 0;
+    assert(!nand_flag(n, 1) && !nand_flag(n, 1) && ota.erases[0] == 1);
+    assert(!memcmp(ota.data[0], "ota:kernel2", 11));
+    for (unsigned i = 11; i < B; ++i) assert(ota.data[0][i] == (i < 256 ? ' ' : 0xff));
+    assert(!nand_flag(n, 0) && !memcmp(ota.data[0], "ota:kernel ", 11));
+    affected = 0;
+    fault = CORRUPT_PROGRAM;
+    assert(nand_flag(n, 1));
+    fault = FAILED_VERIFY;
+    assert(nand_flag(n, 0));
+    nand_close(n);
+}
+
+/* Exercise the complete two-boot handoff with real files and the NAND above.
+ * Model the board's sysfs and kernel mounts, never open a host device. */
+#define CARD "card"
+#define STATE_DIR "data"
+#include "../session.h"
+
+static const char *battery = "78\n";
+static const char *cmdline = "init=/linuxrc root=/dev/mtdblock_bbt_ro2 ro\n";
+static FILE *board_file(const char *path, const char *mode) {
+    const char *s = !strcmp(path, "/proc/cmdline") ? cmdline : battery;
+    return s ? fmemopen((void *)s, strlen(s), mode) : NULL;
+}
+
+static int board_open(const char *path, int flags, ...) {
+    if (!strcmp(path, "/dev/i2c-2")) return open("/dev/null", flags);
+    assert(!strcmp(path, "/tmp/disc-install.lock"));
+    return open("lock", flags, 0600);
+}
+
+static int address, soc, ready;
+static int board_ioctl(int fd, unsigned long op, uintptr_t arg) {
+    assert(fd >= 0);
+    if (op == I2C_SLAVE || op == I2C_SLAVE_FORCE) {
+        address = (int)arg;
+        return 0;
+    }
+    assert(op == I2C_SMBUS);
+    struct i2c_smbus_ioctl_data *req = (void *)arg;
+    assert(req->read_write == I2C_SMBUS_READ && req->size == I2C_SMBUS_BYTE_DATA);
+    if (address != 0x64) return -1; /* No USB. */
+    switch (req->command) {
+    case 0x00: req->data->byte = 0xa0; break;
+    case 0x08: req->data->byte = 0; break;
+    case 0xa7: req->data->byte = ready; break;
+    case 0x04: req->data->byte = soc; break;
+    default: abort();
+    }
+    return 0;
+}
+
+#define ioctl(fd, op, arg) board_ioctl(fd, op, (uintptr_t)(arg))
+#define statfs(path, st) ((st)->f_type = UBIFS_SUPER_MAGIC, 0)
+#define fopen board_file
+#define open board_open
+#include "../device.c"
+#undef ioctl
+#undef open
+#undef fopen
+#undef statfs
+
+static char expected[65];
+#undef STOCK_SIZE
+#undef STOCK_SHA
+#define STOCK_SIZE IMAGE_BYTES
+#define STOCK_SHA expected
+
+static int legacy_fat;
+static int card_renameat2(int from, const char *src, int to, const char *dst, unsigned flags) {
+    if (legacy_fat) {
+        errno = EINVAL;
+        return -1;
+    }
+    return renameat2(from, src, to, dst, flags);
+}
+static const char *boot_error;
+static unsigned boot_probes;
+static const char *probe_installed(void) {
+    assert(!root.raw_open && !root.view_open);
+    ++boot_probes;
+    return boot_error;
+}
+
+#define image_check_written_main probe_installed
+#define renameat2 card_renameat2
+#include "../session.c"
+#undef renameat2
+#undef image_check_written_main
+
+static int in_session;
+static void check_erase_record(void) {
+    if (in_session) assert(install_state() == RUNNING);
+}
+
+static unsigned mounts;
+static const char *card_present(void) {
+    enum install_state state = install_state();
+    assert(state == CHECKING || state == RUNNING);
+    mounts++;
+    return NULL;
+}
+
+static const char *missing_card(void) {
+    return "missing";
+}
+
+static void test_backup_publication(void) {
+    /* Another backup appeared after the initial lookup. Neither a native
+     * no-replace rename nor the older FAT path may clobber it. */
+    const char *tmp = CARD "/pending";
+    for (int fat = 0; fat <= 1; ++fat) {
+        legacy_fat = fat;
+        int fd = open(tmp, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        assert(fd >= 0 && write(fd, "one", 3) == 3 && !close(fd));
+        assert(!publish_backup(tmp, BACKUP) && access(tmp, F_OK));
+        fd = open(tmp, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        assert(fd >= 0 && write(fd, "two", 3) == 3 && !close(fd));
+        assert(publish_backup(tmp, BACKUP) && errno == EEXIST);
+        char content[3];
+        fd = open(BACKUP, O_RDONLY);
+        assert(fd >= 0 && read(fd, content, 3) == 3 && !close(fd));
+        assert(!memcmp(content, "one", 3) && !unlink(tmp) && !unlink(BACKUP));
+    }
+    legacy_fat = 0;
+}
+
+static void test_existing_backup(const char *path, const struct image *payload) {
+    /* Even an unusable backup is the user's file. With stock still installed
+     * it must neither block installation nor be silently replaced. */
+    reset();
+    memcpy(root.data[0], input, sizeof root.data[0]);
+    memcpy(root.data[1], input + B, B);
+    memcpy(root.data[2], input + 2 * B, 17);
+    int fd = open(BACKUP, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    assert(fd >= 0 && write(fd, "bad", 3) == 3 && !close(fd));
+    assert(restore_recovery() && !ota.erases[0] && !root.erases[0]);
+    assert(!prepare_install(path, payload, payload) && install_state() == READY);
+    assert(!memcmp(ota.data[0], "ota:kernel2", 11));
+    fd = open(BACKUP, O_RDONLY);
+    char content[4];
+    assert(fd >= 0 && read(fd, content, sizeof content) == 3 && !close(fd));
+    assert(!memcmp(content, "bad", 3));
+    assert(!truncate(BACKUP, STOCK_SIZE) && restore_recovery());
+    assert(install_state() == READY && !memcmp(ota.data[0], "ota:kernel2", 11));
+    assert(!unlink(BACKUP) && !clear_request());
+}
+
+static void test_reinstall(const char *path, const struct image *payload) {
+    /* Only the middle of the old recovery differs from stock. The first
+     * physical block is bad. No card space is needed to discard a custom OS. */
+    reset();
+    root.bad[0] = 1;
+    memcpy(root.data[1], input, B);
+    memcpy(root.data[2], input + B, B);
+    memcpy(root.data[3], input + 2 * B, 17);
+    root.data[2][51] ^= 1;
+    const enum fault errors[] = {LOGICAL_DAMAGE, LOGICAL_SHORT, FAILED_READ, LOGICAL_ECC};
+    for (unsigned i = 0; i < sizeof errors / sizeof *errors; ++i) {
+        fault = errors[i];
+        assert(prepare_install(path, payload, payload));
+        assert(!root.erases[1] && !ota.erases[0] && install_state() == NO_REQUEST);
+    }
+    fault = OUTPUT_FULL;
+    assert(!prepare_install(path, payload, payload));
+    assert(access(BACKUP, F_OK) && errno == ENOENT);
+    assert(!memcmp(root.data[2], input + B, B) && root.erases[2] == 1);
+    assert(install_state() == READY && !memcmp(ota.data[0], "ota:kernel2", 11));
+    assert(!clear_request());
+
+    /* A previous installer may have saved modified bytes as a partition
+     * dump. Never replace that file or let it become a restore source. */
+    fault = OK;
+    int fd = open(BACKUP, O_RDWR | O_CREAT | O_EXCL, 0600);
+    assert(fd >= 0 && write(fd, "old", 3) == 3 && !ftruncate(fd, 25 * MIB));
+    assert(!prepare_install(path, payload, payload) && install_state() == READY);
+    assert(root.erases[2] == 1 && ota.erases[0] == 1);
+    assert(restore_recovery() && install_state() == READY);
+    assert(!close(fd));
+    fd = open(BACKUP, O_RDONLY);
+    char marker[3];
+    assert(fd >= 0 && read(fd, marker, 3) == 3 && !memcmp(marker, "old", 3));
+    assert(lseek(fd, 0, SEEK_END) == 25 * MIB && !close(fd));
+    assert(!unlink(BACKUP) && !clear_request());
+}
+
+/* Same valid superblock, different content; include the whole final block. */
+static void seed_previous(const struct image *payload) {
+    for (unsigned i = 0; i < 3; ++i) {
+        assert(!image_read_block(payload, i, root.data[i]));
+        root.data[i][100] ^= 0x80;
+    }
+    uint64_t used = htole64(IMAGE_BYTES);
+    memcpy(root.data[0] + 40, &used, sizeof used);
+    memcpy(ota.data[0], "ota:kernel2", 11);
+}
+
+static void test_main_restore(const char *path, const struct image *payload) {
+    struct request req;
+    struct retry_image restore = {.action = RESTORE_PREVIOUS};
+    struct retry_image retry = {0};
+    reset();
+    seed_previous(payload);
+    assert(!make_request(&req, path, payload) && !publish_request(&req));
+    assert(install_main(&restore, card_present) && install_state() == READY);
+    assert(!main_backup_sha(restore.sha));
+
+    /* A read mismatch, low space or an existing corrupted file must stop
+     * before any erase, leaving the original available for cancellation. */
+    fault = LOGICAL_DAMAGE;
+    assert(install_main(NULL, card_present) && install_state() == CHECKING);
+    fault = OUTPUT_FULL;
+    assert(install_main(&retry, card_present) && !root.erases[0] && !ota.erases[0]);
+    assert(!main_backup_sha(restore.sha) && install_main(&restore, card_present));
+    fault = OK;
+    const unsigned phys[] = {1, 4, 5};
+    static unsigned char previous[3][B];
+    memcpy(previous, root.data, sizeof previous);
+    reset();
+    memcpy(ota.data[0], "ota:kernel2", 11);
+    root.bad[0] = root.bad[2] = root.bad[3] = 1;
+    for (unsigned i = 0; i < 3; ++i) memcpy(root.data[phys[i]], previous[i], B);
+    hash_ctx *hash = hash_begin();
+    assert(hash && !hash_update(hash, previous, sizeof previous) && !hash_end(hash, req.backup_sha));
+    char file[SNAPSHOT_PATH_SIZE];
+    snapshot_path(&req, file);
+    int fd = open(file, O_EXCL | O_CREAT | O_WRONLY, 0600);
+    assert(fd >= 0 && write(fd, "old", 3) == 3 && !close(fd));
+    assert(install_main(&retry, card_present) && !root.erases[1] && !ota.erases[0]);
+    struct stat st;
+    assert(!stat(file, &st) && st.st_size == 3 && !unlink(file));
+    assert(!cancel_install());
+
+    /* A partial install followed by a reboot must restore exactly the
+     * original good-block stream, never snapshot the half-written NAND. */
+    memcpy(ota.data[0], "ota:kernel2", 11);
+    unsigned flags = ota.erases[0];
+    assert(!make_request(&req, path, payload) && !publish_request(&req));
+    affected = 4;
+    fault = SHORT_PROGRAM;
+    legacy_fat = 1;
+    assert(install_main(NULL, card_present));
+    legacy_fat = 0;
+    assert(root.programs[1] == 1 && root.programs[4] == 3 && !root.erases[5]);
+    assert(read_request(&req) == RUNNING && req.backup_size == sizeof previous);
+    assert(main_backup_sha(restore.sha) && cancel_install());
+    assert(!stat(file, &st) && st.st_size == sizeof previous);
+    assert(install_main(NULL, card_present) && ota.erases[0] == flags);
+    restore.sha[0] ^= 1;
+    assert(install_main(&restore, card_present) && root.erases[1] == 1);
+    assert(main_backup_sha(restore.sha));
+    assert(install_main(&restore, missing_card));
+    assert(!rename(file, CARD "/held") && install_main(&restore, card_present));
+    assert(!rename(CARD "/held", file));
+    fd = open(file, O_RDWR);
+    assert(fd >= 0 && pwrite(fd, "!", 1, B) == 1);
+    assert(install_main(&restore, card_present) && root.erases[1] == 1);
+    assert(pwrite(fd, previous[1], 1, B) == 1 && !close(fd));
+    battery = "40\n";
+    assert(install_main(&restore, card_present) && root.erases[1] == 1);
+    battery = "78\n";
+    /* No original install file needed. RETRY.SQUASHFS cannot hijack restore. */
+    assert(!rename(path, CARD "/" RETRY_IMG));
+    fault = ERASE_ERROR;
+    assert(install_main(&restore, card_present) && install_state() == RUNNING);
+    assert(cancel_install() && ota.erases[0] == flags && !boot_probes);
+    affected = 1;
+    fault = LOGICAL_DAMAGE;
+    assert(install_main(&restore, card_present) && install_state() == RUNNING);
+    assert(!boot_probes && ota.erases[0] == flags);
+    fault = OK;
+    boot_error = "Bad init or inittab";
+    assert(install_main(&restore, card_present) && boot_probes == 1);
+    assert(install_state() == RUNNING && ota.erases[0] == flags && cancel_install());
+    boot_error = NULL;
+    assert(!install_main(&restore, card_present) && boot_probes == 2);
+    assert(!rename(CARD "/" RETRY_IMG, path));
+    assert(install_state() == NO_REQUEST && !main_backup_sha(restore.sha));
+    assert(install_main(&restore, card_present) && !memcmp(ota.data[0], "ota:kernel ", 11));
+    for (unsigned i = 0; i < 3; ++i) assert(!memcmp(root.data[phys[i]], previous[i], B));
+    assert(!root.erases[0] && !root.erases[2] && !root.erases[3] && !root.erases[5]);
+    assert(!unlink(file));
+    mounts = 0;
+}
+
+static void test_old_running(const char *path, const struct image *payload) {
+    reset();
+    struct request req;
+    assert(!make_request(&req, path, payload));
+    memcpy(req.magic, "DISC-v1", 8);
+    req.state = RUNNING;
+    unsigned char legacy[248] = {0}, sha[SHA_LEN];
+    memcpy(legacy, &req, 212);
+    assert(!digest_request(&req, 212, legacy + 212));
+    int fd = open(REQUEST, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    assert(fd >= 0 && write(fd, legacy, sizeof legacy) == sizeof legacy && !close(fd));
+    assert(install_state() == RUNNING && !main_backup_sha(sha) && cancel_install());
+    struct retry_image choice = {.action = RESTORE_PREVIOUS};
+    assert(install_main(&choice, card_present) && !root.erases[0]);
+    /* Legacy post-erase retry still works even without a readable old OS. */
+    choice.action = RETRY_ORIGINAL;
+    assert(!install_main(&choice, card_present) && root.programs[0] == 1);
+    assert(install_state() == NO_REQUEST && !main_backup_sha(sha));
+    mounts = 0;
+}
+
+static void test_return_boundary(const char *path, const struct image *payload) {
+    struct request req;
+    assert(!make_request(&req, path, payload));
+    reset();
+    memcpy(ota.data[0], "ota:kernel2", 11);
+    assert(!publish_request(&req));
+
+    /* An initial matching block is not a write. Fail while comparing the
+     * second, then simulate a restart by going back through the record. */
+    assert(!image_read_block(payload, 0, root.data[0]));
+    fault = SHORT_READ;
+    assert(install_main(NULL, card_present) && install_state() == CHECKING);
+    assert(!root.erases[0] && !root.erases[1] && !ota.erases[0]);
+    assert(!cancel_install() && install_state() == NO_REQUEST);
+    assert(!memcmp(ota.data[0], "ota:kernel ", 11));
+    assert(cancel_install());
+
+    /* Even a failed first erase is ambiguous. A missing SD on a later
+     * attempt must not downgrade the record and allow a MainOS boot. */
+    reset();
+    seed_previous(payload);
+    assert(!publish_request(&req));
+    affected = 0;
+    fault = ERASE_ERROR;
+    assert(install_main(NULL, card_present) && root.erases[0] && !root.programs[0]);
+    assert(install_state() == RUNNING && cancel_install());
+    assert(install_main(&(struct retry_image){0}, missing_card) && cancel_install());
+    assert(!ota.erases[0] && !memcmp(ota.data[0], "ota:kernel2", 11));
+
+    /* Replace the failed medium. A damaged replacement, removal during
+     * review or even a one-byte change after approval cannot authorize I/O. */
+    unsigned attempts = root.erases[0];
+    fault = OK;
+    const char *replacement = CARD "/" RETRY_IMG;
+    int fd = open(replacement, O_RDWR | O_CREAT | O_EXCL, 0600);
+    assert(fd >= 0 && write(fd, "bad", 3) == 3);
+    struct retry_image choice = {0};
+    assert(install_main(&choice, card_present) && choice.action == RETRY_ORIGINAL);
+    assert(!image_read_block(payload, 0, output));
+    assert(pwrite(fd, output, B, 0) == B);
+    const char *check = CARD "/" RETRY_IMG ".sha256";
+    int digest = open(check, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    assert(digest >= 0 && write(digest, expected, 64) == 64 && !close(digest));
+    assert(install_main(&choice, card_present) && choice.action == RETRY_ORIGINAL);
+    assert(root.erases[0] == attempts && !ota.erases[0] && !unlink(check));
+    assert(install_main(&choice, card_present) && choice.action == REVIEW_REPLACEMENT);
+    assert(install_state() == RUNNING && cancel_install());
+    choice.action = APPROVED_REPLACEMENT;
+    assert(pwrite(fd, "x", 1, 120) == 1 && !close(fd));
+    assert(install_main(&choice, card_present));
+    assert(!unlink(replacement) && install_main(&choice, card_present));
+    assert(root.erases[0] == attempts && !ota.erases[0] && install_state() == RUNNING);
+
+    /* A fresh copy of the pinned bytes at the rescue location needs no
+     * change of authorization, even when the original path is missing. */
+    assert(!rename(path, replacement));
+    choice.action = RETRY_ORIGINAL;
+    assert(!install_main(&choice, card_present) && install_state() == NO_REQUEST);
+    assert(!memcmp(ota.data[0], "ota:kernel ", 11) && root.erases[0] > attempts);
+    assert(!rename(replacement, path));
+}
+
+static void test_recovery_only(const struct image *payload) {
+    reset();
+    memcpy(ota.data[0], "ota:kernel ", 11);
+    cmdline = "root=/dev/mtdblock_bbt_ro4";
+    assert(reinstall_recovery(payload) && !root.erases[0]);
+    cmdline = "root=/dev/mtdblock_bbt_ro2";
+    battery = "40\n";
+    assert(reinstall_recovery(payload) && !root.erases[0]);
+    battery = "78\n";
+    assert(!reinstall_recovery(payload));
+    assert(!main_opens && !ota.erases[0] && install_state() == NO_REQUEST);
+    assert(!memcmp(ota.data[0], "ota:kernel ", 11));
+    assert(root.erases[0] && root.logical_reads && access(BACKUP, F_OK));
+    assert(!memcmp(root.data[1], input + B, B));
+
+    /* With stock installed, preserve it, and keep it through further
+     * reinstalls, including one where verification fails. */
+    reset();
+    memcpy(root.data[0], input, B);
+    memcpy(root.data[1], input + B, B);
+    memcpy(root.data[2], input + 2 * B, 17);
+    assert(!reinstall_recovery(payload) && !check_stock(BACKUP));
+    root.data[0][0] ^= 1;
+    fault = LOGICAL_DAMAGE;
+    assert(reinstall_recovery(payload) && !check_stock(BACKUP));
+    assert(!main_opens && !ota.erases[0] && install_state() == NO_REQUEST);
+    assert(!unlink(BACKUP));
+}
+
+static void test_checksums(const char *path, const struct image *payload) {
+    const char *checksum = CARD "/image version 1.squashfs.sha256";
+    char sha[65];
+    sha_text(payload->sha, sha);
+    struct image candidate;
+    int fd = open(checksum, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    assert(fd >= 0 && write(fd, sha, 64) == 64);
+    assert(!open_main_image(&candidate, path) && !close(candidate.fd));
+    assert(dprintf(fd, " *./image version 1.squashfs\r\n") > 0);
+    assert(!open_main_image(&candidate, path) && !close(candidate.fd));
+    assert(!ftruncate(fd, 0) && !lseek(fd, 0, SEEK_SET));
+    assert(dprintf(fd, "%s  other.squashfs\n", sha) > 0);
+    assert(open_main_image(&candidate, path));
+    assert(!ftruncate(fd, 0) && !lseek(fd, 0, SEEK_SET));
+    assert(dprintf(fd, "%s  image version 1.squashfs\n", sha) > 0);
+    assert(!open_main_image(&candidate, path) && !close(candidate.fd));
+    assert(pwrite(fd, sha[0] == '0' ? "1" : "0", 1, 0) == 1);
+    assert(open_main_image(&candidate, path));
+    assert(!ftruncate(fd, 63) && !close(fd));
+    assert(open_main_image(&candidate, path) && !unlink(checksum));
+}
+
+static void test_flash_logs(const char *path, const struct image *payload) {
+    reset();
+    /* Bypass the backup probe so the injected ECC fault occurs on readback. */
+    int fd = open(BACKUP, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    assert(fd >= 0 && !close(fd));
+    root.bad[0] = 1;
+    fault = VERIFY_ECC_ONCE;
+    assert(!prepare_install(path, payload, payload));
+    assert(root.programs[1] == 2 && !root.programs[0]);
+    assert(!unlink(BACKUP));
+    assert(!reinstall_recovery(payload));
+    FILE *app = fopen(CARD "/disc-install.log", "r");
+    char line[512];
+    unsigned count = 0;
+    int ecc = 0;
+    assert(app);
+    while (fgets(line, sizeof line, app)) {
+        if (strstr(line, "stage=program via=raw logical=0 physical=1") &&
+            strstr(line, "ecc_failed=1")) ecc = 1;
+        if (!strstr(line, "NAND mtd4:")) continue;
+        if (!count) assert(strstr(line, "blocks=3 rewritten=3 skipped=0 raw_verified=3 boot_read=3 "
+                                       "erase_attempts=4 retries=1 bad_blocks=1 result=verified"));
+        else assert(strstr(line, "blocks=3 rewritten=0 skipped=3 raw_verified=3 boot_read=3 "
+                                 "erase_attempts=0 retries=0 bad_blocks=1 result=verified"));
+        ++count;
+    }
+    assert(ecc && count == 2 && !fclose(app));
+
+    struct request req;
+    assert(!make_request(&req, path, payload) && !publish_request(&req));
+    reset();
+    assert(!image_read_block(payload, 0, root.data[0]));
+    FILE *log = tmpfile();
+    int saved = dup(STDERR_FILENO);
+    assert(log && saved >= 0 && dup2(fileno(log), STDERR_FILENO) >= 0);
+    fault = FAILED_VERIFY;
+    assert(install_main(NULL, card_present) && install_state() == RUNNING && !ota.erases[0]);
+    fault = LOGICAL_DAMAGE;
+    assert(install_main(&(struct retry_image){0}, card_present) && !ota.erases[0]);
+    fault = OK;
+    assert(!install_main(&(struct retry_image){0}, card_present));
+    assert(dup2(saved, STDERR_FILENO) >= 0 && !close(saved));
+    rewind(log);
+    count = 0;
+    int diagnostic = 0;
+    while (fgets(line, sizeof line, log)) {
+        if (strstr(line, "Diagnostic mtd2: logical=1 physical=1") &&
+            strstr(line, "raw_matches=source")) diagnostic = 1;
+        if (!strstr(line, "NAND mtd")) continue;
+        assert(strstr(line, "mtd2: blocks=3"));
+        if (!count) assert(strstr(line, "rewritten=0 skipped=1 raw_verified=1 boot_read=0 "
+                                        "erase_attempts=3 retries=2 bad_blocks=0 result=Uncorrectable"));
+        if (count == 1) assert(strstr(line, "rewritten=1 skipped=2 raw_verified=3 boot_read=3") &&
+                               strstr(line, "result=NAND boot view SHA mismatch"));
+        if (count == 2) assert(strstr(line, "rewritten=0 skipped=3 raw_verified=3 boot_read=3") &&
+                               strstr(line, "result=verified"));
+        ++count;
+    }
+    assert(count == 3 && diagnostic && !fclose(log));
+    mounts = 0;
+}
+
+static void test_transaction(void) {
+    char dir[] = "/tmp/disc-session-XXXXXX";
+    assert(mkdtemp(dir) && !chdir(dir) && !mkdir(CARD, 0700) && !mkdir(STATE_DIR, 0700));
+    const char *path = CARD "/image version 1.squashfs";
+    unsigned char header[128] = {
+        'h', 's', 'q', 's', [14] = 2, [20] = 3, [22] = 17, [28] = 4, [40] = 120
+    };
+    int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    assert(fd >= 0 && write(fd, input, sizeof input) == sizeof input);
+    assert(pwrite(fd, header, sizeof header, 0) == sizeof header);
+    struct image payload;
+    assert(!open_main_image(&payload, path));
+    sha_text(img.sha, expected);
+    test_checksums(path, &payload);
+    test_flash_logs(path, &payload);
+    test_main_restore(path, &payload);
+    test_old_running(path, &payload);
+    assert(install_state() == NO_REQUEST && !valid_path("../image.squashfs"));
+    assert(!valid_path(APP_FOLDER "/../image.squashfs") && !valid_path(RECOVERY_IMG));
+    assert(valid_path(APP_FOLDER "/image version 1.squashfs"));
+    assert(!power_good(40, -1, -1) && power_good(41, -1, -1));
+    assert(!power_good(-1, -1, -1) && !power_good(101, -1, -1));
+    assert(power_good(0, 0x16, 0x24) && !power_good(0, 0x36, 0x24));
+    assert(!power_good(0, 0, 0xe4) && !power_good(0, 0, 0x20));
+    battery = NULL;
+    soc = 78;
+    assert(check_power()); /* Gauge not ready. */
+    ready = 0x0c;
+    assert(!check_power());
+    soc = 40;
+    assert(check_power());
+    soc = 255;
+    assert(check_power());
+    battery = "78\n";
+    assert(device_lock(1));
+    assert(!device_lock(0) && device_lock(0));
+    device_unlock();
+    test_backup_publication();
+    test_existing_backup(path, &payload);
+
+    reset();
+    root.bad[0] = 1;
+    memcpy(root.data[1], input, B);
+    memcpy(root.data[2], input + B, B);
+    memcpy(root.data[3], input + 2 * B, 17);
+    battery = "40\n";
+    assert(prepare_install(path, &payload, &payload) && !ota.erases[0] && !root.erases[1]);
+    battery = "75\n";
+    fault = OUTPUT_FULL;
+    assert(prepare_install(path, &payload, &payload));
+    assert(access(BACKUP, F_OK) && !ota.erases[0] && !root.erases[1]);
+    fault = OK;
+
+    assert(!prepare_install(path, &payload, &payload));
+    assert(!check_stock(BACKUP) && install_state() == READY);
+    assert(!memcmp(ota.data[0], "ota:kernel2", 11));
+    assert(install_main(NULL, missing_card) && install_state() == CHECKING);
+    assert(install_main(NULL, card_present) && !mounts);
+    battery = "40\n";
+    assert(cancel_install() && install_state() == CHECKING && ota.erases[0] == 1);
+    battery = "78\n";
+    assert(!cancel_install() && install_state() == NO_REQUEST);
+    assert(!memcmp(ota.data[0], "ota:kernel ", 11));
+    assert(!prepare_install(path, &payload, &payload));
+    assert(install_main(NULL, missing_card) && install_state() == CHECKING);
+    assert(pwrite(fd, "!", 1, B + 51) == 1);
+    reset();
+    assert(install_main(&(struct retry_image){0}, card_present) && mounts == 1 && !root.erases[0] && !ota.erases[0]);
+    assert(install_state() == CHECKING);
+    assert(pwrite(fd, input + B + 51, 1, B + 51) == 1);
+    seed_previous(&payload);
+    fault = DAMAGE_AFTER_WRITE;
+    assert(install_main(&(struct retry_image){0}, card_present) && root.erases[0] && !ota.erases[0]);
+    assert(install_state() == RUNNING && install_main(NULL, card_present) && mounts == 2);
+    assert(install_main(&(struct retry_image){0}, missing_card) && install_state() == RUNNING);
+    assert(cancel_install() && !ota.erases[0]);
+    fault = OK;
+    assert(!install_main(&(struct retry_image){0}, card_present) && mounts == 3);
+    assert(install_state() == NO_REQUEST && root.erases[0] == 1);
+    assert(!memcmp(ota.data[0], "ota:kernel ", 11));
+    unsigned char stale[SHA_LEN];
+    assert(!main_backup_sha(stale));
+    assert(install_main(&(struct retry_image){.action = RESTORE_PREVIOUS}, card_present));
+    assert(install_main(&(struct retry_image){0}, card_present) && mounts == 3);
+
+    /* Recovery verification failure may not arm a reboot. A torn request
+     * is not a stock boot or a retry. A verified legacy backup remains usable. */
+    reset();
+    fault = LOGICAL_DAMAGE;
+    assert(prepare_install(path, &payload, &payload) && !ota.erases[0]);
+    assert(install_state() == NO_REQUEST && !check_stock(BACKUP));
+    fault = OK;
+    assert(!prepare_install(path, &payload, &payload));
+    int record = open(REQUEST, O_WRONLY);
+    assert(record >= 0 && pwrite(record, "!", 1, 16) == 1);
+    assert(install_state() == INVALID_REQUEST && install_main(&(struct retry_image){0}, card_present));
+    assert(cancel_install() && !memcmp(ota.data[0], "ota:kernel2", 11));
+    assert(!ftruncate(record, 8) && !close(record));
+    assert(install_state() == INVALID_REQUEST && install_main(NULL, card_present));
+    assert(!truncate(BACKUP, 25 * MIB) && !restore_recovery());
+    assert(install_state() == NO_REQUEST && !memcmp(root.data[0], input, B));
+    reset();
+    root.bad[0] = root.bad[2] = root.bad[3] = 1;
+    assert(!truncate(BACKUP, 25 * MIB - 3 * B) && !restore_recovery());
+    assert(!memcmp(root.data[1], input, B) && !memcmp(root.data[4], input + B, B));
+    assert(!memcmp(root.data[5], input + 2 * B, 17) && root.data[5][17] == 0xff);
+    int damaged = open(BACKUP, O_WRONLY);
+    assert(damaged >= 0 && pwrite(damaged, "!", 1, B) == 1 && !close(damaged));
+    reset();
+    assert(restore_recovery() && !root.erases[0] && !ota.erases[0]);
+    assert(!unlink(BACKUP));
+    test_reinstall(path, &payload);
+    test_return_boundary(path, &payload);
+    test_recovery_only(&payload);
+    assert(!close(fd) && !close(payload.fd));
+    assert(!unlink(path) && !unlink("lock") && !unlink(CARD "/disc-install.log"));
+    DIR *backups = opendir(MAIN_BACKUPS);
+    assert(backups);
+    struct dirent *entry;
+    while ((entry = readdir(backups))) {
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        assert(strlen(entry->d_name) == 64 + strlen(".squashfs"));
+        assert(!unlinkat(dirfd(backups), entry->d_name, 0));
+    }
+    assert(!closedir(backups) && !rmdir(MAIN_BACKUPS));
+    assert(!rmdir(CARD) && !rmdir(STATE_DIR) && !chdir("/") && !rmdir(dir));
+}
+
+int main(void) {
+    char path[] = "/tmp/nand-test-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    for (unsigned i = 0; i < sizeof input; ++i) input[i] = (unsigned char)(i + i / B);
+    assert(write(fd, input, sizeof input) == (ssize_t)sizeof input);
+    assert(!image_open(&img, path, sizeof input));
+    assert(!unlink(path));
+    test_preflight();
+    test_mapping();
+    test_interruptions(fd);
+    test_verification();
+    const enum partition parts[] = {PART_MAIN, PART_RECOVERY};
+    for (unsigned i = 0; i < sizeof parts / sizeof *parts; ++i) {
+        test_backup_then_flash(parts[i]);
+        test_mismatch_log(parts[i], LOGICAL_DAMAGE);
+        test_mismatch_log(parts[i], MEDIA_DAMAGE);
+        test_mismatch_log(parts[i], DIAGNOSTIC_ECC);
+    }
+    test_flag();
+    in_session = 1;
+    test_transaction();
+    assert(!close(fd) && !close(img.fd));
+    puts("NAND and two-boot transaction tests passed");
+    return 0;
+}

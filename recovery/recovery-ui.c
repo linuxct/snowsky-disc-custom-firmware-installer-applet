@@ -1,414 +1,432 @@
-/*
- * Custom SNOWSKY DISC recovery installer UI.
- *
- * Replaces FiiO's stock recovery entirely. Draws its own framebuffer UI (the
- * same 360x360 style as the MainOS app) and drives the offline MainOS flash
- * with standard mtd-utils only. No FiiO binary is invoked: the stock
- * /usr/bin/recovery is never started, so the FiiO Chinese/English recovery
- * screen never appears.
- *
- * Flow:
- *   1. mount the SD card, locate rootfs.squashfs
- *   2. validate the SquashFS 4.0 header and size
- *   3. feed the hardware watchdog while flashing
- *   4. erase + write the MainOS rootfs partition, blink "FLASHING"
- *   5. verify the readback (head + tail) against the source
- *   6. flip the boot flag back to MainOS and reboot
- *
- * Build: see Makefile target recovery-ui. Linked dynamically against the
- * recovery rootfs' own libc (glibc 2.29), so the binary is a few KB.
- */
 #define _GNU_SOURCE
-#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <stdarg.h>
+#include <linux/input.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
-#include <pthread.h>
 #include <unistd.h>
-#include "../../snowsky-disc-sdk/include/display.h"
+#include "../ui.h"
+#include "../device.h"
+#include "../gpio.h"
+#include "../session.h"
 
-#define CARD      "/tmp/sdcard"
-/* Default image if no selection file is present (backwards compatibility with
- * older applets that did not write one). */
-#define IMG       CARD "/rootfs.squashfs"
-/* The MainOS app writes the user's selected image here as a CARD-RELATIVE path
- * before rebooting into recovery. We resolve it against our own /tmp/sdcard
- * mount, because the absolute path differs between MainOS and recovery. */
-#define SELECTION CARD "/install-file-selection.txt"
-/* Logs live on the SD card so they survive the flash and reboot (tmpfs does
- * not). Written throughout the whole process; flushed after every line. */
-#define LOG       CARD "/disc-recovery.log"
-#define FAILFLAG  CARD "/disc-install.failed"
-#define MAX_IMAGE (120LL * 1024 * 1024)   /* MainOS rootfs partition margin */
-#define VERIFY    (4 * 1024 * 1024)      /* readback verify window, bytes */
+enum { STOCK_BOOT = 42 };
 
-enum { WHITE = 0xf3f7fa, MUTED = 0x98b2ca, GREEN = 0x6eebbd, AMBER = 0xffc674,
-       RED = 0xff6b6b, DARK_BLINK = 0x101927 };
+static int mounted;
+static int restoring;
+static pid_t worker;
 
-/* The image to flash, resolved at runtime. Defaults to the legacy
- * rootfs.squashfs; overridden by the MainOS app's selection file so the
- * recovery flashes exactly the file the user picked. */
-static char img_path[280] = IMG;
-
-static FILE *logf;
-static void logline(const char *fmt, ...) {
-    va_list ap;
-    va_start(ap, fmt);
-    if (logf) {
-        vfprintf(logf, fmt, ap);
-        fputc('\n', logf);
-        fflush(logf);
-        /* Flush to the SD card so the line survives a crash or power loss. */
-        int fd = fileno(logf);
-        if (fd >= 0) fsync(fd);
-    }
-    va_end(ap);
-    /* Mirror to stderr so a crash still leaves a trace on the console. */
-    fprintf(stderr, "[rec] ");
-    vfprintf(stderr, fmt, ap);
-    fputc('\n', stderr);
-    fflush(stderr);
+static void draw_install(int bright) {
+    screen_clear();
+    screen_text(180, 90, 3, GREEN, "CUSTOM OS");
+    screen_text(180, 140, 3, bright ? AMBER : MUTED, restoring ? "RESTORING" : "INSTALLING");
+    screen_text(180, 190, 2, AMBER, "DO NOT POWER OFF");
+    screen_text(180, 240, 2, MUTED, restoring ? "PREVIOUS MAINOS" : "CHECKING AND WRITING");
 }
 
-/* Dump the real /proc/mtd to the card log so the actual on-device format and
- * partition names are visible (no more guessing). */
-static void dump_proc_mtd(void) {
-    FILE *f = fopen("/proc/mtd", "r");
-    if (!f) { logline("/proc/mtd: cannot open"); return; }
-    char line[256];
-    logline("--- /proc/mtd begin ---");
-    while (fgets(line, sizeof line, f)) {
-        size_t n = strlen(line);
-        while (n && (line[n-1] == '\n' || line[n-1] == '\r')) line[--n] = '\0';
-        logline("mtd| %s", line);
-    }
-    logline("--- /proc/mtd end ---");
-    fclose(f);
+static void draw_failure(const char *error, const char *status, const char *action) {
+    screen_clear();
+    screen_text(180, 76, 3, RED, "STOPPED");
+    draw_error_text(128, error);
+    screen_text(180, 184, 2, MUTED, status);
+    screen_text(180, 235, 2, AMBER, action);
 }
 
-/* Resolve an mtd partition label (e.g. "rootfs") to /dev/mtdN using FiiO's own
- * proven helper (ota_utils.sh mtd_name_to_dev), the same one the MainOS app
- * uses successfully. This avoids reimplementing the /proc/mtd parse in C,
- * which kept failing on the real device format. */
-static int mtd_dev(const char *name, char *out, size_t out_len) {
-    char cmd[160];
-    snprintf(cmd, sizeof cmd,
-             ". /etc/ota_bin/ota_utils.sh >/dev/null 2>&1; mtd_name_to_dev %s 2>/dev/null",
-             name);
-    FILE *p = popen(cmd, "r");
-    if (!p) return -1;
-    char dev[64] = {0};
-    if (!fgets(dev, sizeof dev, p)) { pclose(p); return -1; }
-    int rc = pclose(p);
-    size_t n = strlen(dev);
-    while (n && (dev[n-1] == '\n' || dev[n-1] == '\r' || dev[n-1] == ' ')) dev[--n] = '\0';
-    /* Accept ONLY a valid /dev/mtdN path; reject anything else (empty, an
-     * error string, or a bare partition-not-found message). The previous
-     * check was inverted and discarded every good result. */
-    if (rc != 0 || strncmp(dev, "/dev/mtd", 8) != 0) {
-        logline("mtd_name_to_dev %s -> '%s' (rc=%d) REJECTED", name, dev, rc);
-        return -1;
+/* The v18 kernel describes x2000-key but the supplied sr11-keys module
+ * targets another board. Prefer the actual DISC input device when present. */
+static int open_keys(void) {
+    DIR *dir = opendir("/dev/input");
+    if (!dir) return -1;
+    struct dirent *entry;
+    int fd = -1;
+    while ((entry = readdir(dir))) {
+        if (strncmp(entry->d_name, "event", 5)) continue;
+        fd = openat(dirfd(dir), entry->d_name, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) continue;
+        char name[64] = {0};
+        if (ioctl(fd, EVIOCGNAME(sizeof name - 1), name) > 0 &&
+            !strcmp(name, "x2000_key")) break;
+        close(fd);
+        fd = -1;
     }
-    snprintf(out, out_len, "%s", dev);
-    logline("resolved %s -> %s", name, dev);
+    closedir(dir);
+    return fd;
+}
+
+/* DISC play-key and vol-up-key are GPB15 and GPB13, active low.
+ * Claim only unowned inputs and release them before installing. */
+#define PLAY_PIN "47"
+#define UP_PIN "45"
+
+static int open_button(const char *number) {
+    if (gpio_write("/sys/class/gpio/export", number)) return -1;
+    char path[64];
+    snprintf(path, sizeof path, "/sys/class/gpio/gpio%s/direction", number);
+    int fd = -1;
+    if (!gpio_write(path, "in")) {
+        snprintf(path, sizeof path, "/sys/class/gpio/gpio%s/value", number);
+        fd = open(path, O_RDONLY | O_CLOEXEC);
+    }
+    if (fd < 0) gpio_write("/sys/class/gpio/unexport", number);
+    return fd;
+}
+
+/* Nonblocking: even a successfully opened input device may stay silent. */
+enum { PRESS_PLAY = 1, PRESS_UP = 2 };
+
+static int button_pressed(int fd, int gpio, int *samples, int allow_up) {
+    if (!gpio) {
+        struct input_event ev;
+        ssize_t n = read(fd, &ev, sizeof ev);
+        if (n < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
+        if (n != sizeof ev) return -1;
+        if (ev.type != EV_KEY || ev.value != 1) return 0;
+        if (ev.code == 250) return PRESS_PLAY;
+        return allow_up && ev.code == 251 ? PRESS_UP : 0;
+    }
+    char level;
+    if (pread(fd, &level, 1, 0) != 1 || (level != '0' && level != '1')) return -1;
+    /* Require two released samples, then two pressed. Ignore a held key. */
+    if (level == '1') *samples = *samples ? 2 : 1;
+    else if (*samples < 2) *samples = 0;
+    else if (++*samples == 4) return 1;
     return 0;
 }
 
-/* Run a command, returning its exit status (or -1 on fork/exec failure). */
-static int run(const char *cmd) {
-    int rc = system(cmd);
-    if (rc == -1) return -1;
-    return WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
+static void close_keys(int fd, const char *pin) {
+    if (fd < 0) return;
+    close(fd);
+    if (pin) gpio_write("/sys/class/gpio/unexport", pin);
 }
 
-static void fail(const char *msg) {
-    logline("FAILED: %s", msg);
-    screen_clear();
-    screen_text(180, 120, 3, RED, "INSTALL");
-    screen_text(180, 170, 2, RED, "FAILED");
-    screen_text(180, 210, 2, MUTED, msg);
-    screen_show(1);
-    sleep(5);
-    /* Mark failure so a later boot knows, then halt for inspection. */
-    FILE *f = fopen(FAILFLAG, "w");
-    if (f) { fprintf(f, "%s\n", msg); fclose(f); }
-    /* Do not reboot into a possibly half-written system; stay in recovery. */
-    for (;;) pause();
-}
-
-/* Feed the hardware watchdog from a background child while we flash. */
-static pid_t feed_watchdog(void) {
-    pid_t pid = fork();
-    if (pid == 0) {
-        /* Child: keep feeding until the parent dies. */
-        while (1) {
-            if (run("/usr/bin/cmd_watchdog feed >/dev/null 2>&1") != 0) break;
-            usleep(4 * 1000 * 1000);
+/* A separate process keeps the watchdog alive even while MTD ioctls block.
+ * It owns the display until waitpid; no shared framebuffer or pthread state. */
+static int start_worker(void) {
+    if (system("/usr/bin/cmd_watchdog start 60000") ||
+        system("/usr/bin/cmd_watchdog feed")) return -1;
+    pid_t parent = getpid();
+    worker = fork();
+    if (worker < 0) return -1;
+    if (!worker) {
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent) _exit(1);
+        for (unsigned tick = 0;; tick++) {
+            draw_install((tick & 1) == 0);
+            screen_show(1);
+            usleep(400000);
+            if (tick % 10 == 9 && system("/usr/bin/cmd_watchdog feed")) _exit(1);
         }
-        _exit(0);
     }
-    if (pid > 0) run("/usr/bin/cmd_watchdog start 60000 >/dev/null 2>&1");
-    return pid;
+    return 0;
 }
 
-static void stop_watchdog(pid_t pid) {
-    if (pid > 0) { kill(pid, 9); waitpid(pid, NULL, 0); }
-    run("/usr/bin/cmd_watchdog stop >/dev/null 2>&1");
+static void stop_worker(void) {
+    if (worker > 0) {
+        kill(worker, SIGKILL);
+        while (waitpid(worker, NULL, 0) < 0 && errno == EINTR) {}
+        worker = 0;
+    }
+    system("/usr/bin/cmd_watchdog stop");
 }
 
-/* Locate and mount the SD card. Tries the known block nodes first, then any
- * /dev/sd* partition, mirroring the stock discovery order. The card is
- * considered mounted once the MainOS selection file OR the legacy default
- * image is present, so a user-selected image is found even when
- * rootfs.squashfs does not exist. */
-static int card_ready(void) {
-    return access(SELECTION, F_OK) == 0 || access(IMG, F_OK) == 0;
-}
-static int mount_sdcard(void) {
-    mkdir(CARD, 0755);
-    const char *try[] = { "/dev/mmcblk0p1", "/dev/sda1", NULL };
-    for (int i = 0; try[i]; ++i) {
-        if (access(try[i], F_OK)) continue;
-        char cmd[160];
-        snprintf(cmd, sizeof cmd, "mount -o iocharset=utf8 %s %s 2>/dev/null || mount %s %s 2>/dev/null",
-                 try[i], CARD, try[i], CARD);
-        if (run(cmd) == 0 && card_ready()) return 0;
-    }
-    DIR *d = opendir("/dev");
-    if (d) {
-        struct dirent *e;
-        while ((e = readdir(d))) {
-            if (strncmp(e->d_name, "sd", 2) || !isdigit((unsigned char)e->d_name[2])) continue;
-            char path[280], cmd[320];
-            snprintf(path, sizeof path, "/dev/%s", e->d_name);
-            snprintf(cmd, sizeof cmd, "mount -o iocharset=utf8 %s %s 2>/dev/null || mount %s %s 2>/dev/null",
-                     path, CARD, path, CARD);
-            if (run(cmd) == 0 && card_ready()) { closedir(d); return 0; }
-        }
-        closedir(d);
+static int mount_device(const char *dev) {
+    struct stat st;
+    if (stat(dev, &st) || !S_ISBLK(st.st_mode)) return -1;
+    const char *types[] = { "exfat", "vfat", "ext4", "ntfs" };
+    unsigned long flags = MS_NODEV | MS_NOSUID | MS_NOEXEC;
+    for (unsigned i = 0; i < sizeof types / sizeof types[0]; i++) {
+        if (i < 2 && !mount(dev, CARD, types[i], flags, "iocharset=utf8")) return 0;
+        if (!mount(dev, CARD, types[i], flags, NULL)) return 0;
     }
     return -1;
 }
 
-/* Read the MainOS app's selection file (a CARD-RELATIVE path written before
- * rebooting) and resolve it against our own /tmp/sdcard mount into img_path.
- * If no selection file exists, img_path keeps the legacy rootfs.squashfs
- * default so older applets still work. Returns 0 if a selection was applied. */
-static int apply_selection(void) {
-    FILE *f = fopen(SELECTION, "r");
-    if (!f) { logline("no selection file; using default %s", IMG); return 0; }
-    char rel[256] = {0};
-    if (!fgets(rel, sizeof rel, f)) { fclose(f); logline("selection file unreadable"); return 0; }
-    fclose(f);
-    size_t n = strlen(rel);
-    while (n && (rel[n-1] == '\n' || rel[n-1] == '\r' || rel[n-1] == ' ')) rel[--n] = '\0';
-    if (!*rel) { logline("selection file empty"); return 0; }
-    /* Reject anything that could escape the card root. */
-    if (!strncmp(rel, "/", 1) || strstr(rel, "..")) {
-        logline("selection '%s' rejected (must be card-relative)", rel);
-        return 0;
-    }
-    snprintf(img_path, sizeof img_path, "%s/%s", CARD, rel);
-    logline("selection applied: flashing '%s' (rel '%s')", img_path, rel);
-    return 1;
-}
-
-/* Validate the SquashFS 4.0 header and size before any erase. Flashes the
- * image at img_path (the user's selection, or the legacy default). */
-static long long validate_image(void) {
+static const char *card_device(void) {
     struct stat st;
-    if (stat(img_path, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) fail("selected image not on card");
-    if (st.st_size > MAX_IMAGE) fail("image too large for MainOS partition");
-    unsigned char hdr[96];
-    int fd = open(img_path, O_RDONLY);
-    if (fd < 0 || read(fd, hdr, sizeof hdr) != (ssize_t)sizeof hdr) { close(fd); fail("cannot read image"); }
-    close(fd);
-    if (memcmp(hdr, "hsqs", 4)) fail("not a SquashFS image");
-    /* Version field at offset 28 must be 4 (little-endian). */
-    unsigned char v[4];
-    memcpy(v, hdr + 28, 4);
-    if (!(v[0] == 4 && v[1] == 0 && v[2] == 0 && v[3] == 0)) fail("not SquashFS version 4");
-    logline("image %s size %lld bytes, SquashFS 4.0 header OK", img_path, (long long)st.st_size);
-    return st.st_size;
-}
-
-/* Draw the flashing screen. The "FLASHING" word blinks (AMBER <-> dark) via a
- * background thread while the blocking erase/write runs, so the user sees it
- * pulse during the whole operation. */
-static volatile int g_flash_on = 1;
-static volatile int g_flash_active = 0;
-
-static void draw_flash(void) {
-    screen_clear();
-    screen_text(180, 90, 3, GREEN, "CUSTOM OS");
-    screen_text(180, 140, 3, g_flash_on ? AMBER : DARK_BLINK, "FLASHING");
-    screen_text(180, 190, 2, MUTED, "DO NOT POWER OFF");
-    screen_text(180, 240, 2, MUTED, "WRITING MAINOS");
-    screen_show(1);
-}
-
-static void *flash_blink_thread(void *unused) {
-    (void)unused;
-    while (g_flash_active) {
-        g_flash_on = !g_flash_on;
-        draw_flash();
-        usleep(400 * 1000);
-    }
+    if (!stat("/dev/mmcblk0p1", &st) && S_ISBLK(st.st_mode)) return "/dev/mmcblk0p1";
+    if (!stat("/dev/sda1", &st) && S_ISBLK(st.st_mode)) return "/dev/sda1";
     return NULL;
 }
 
-static pid_t g_blink_tid = 0;
-static void flash_start(void) {
-    g_flash_on = 1;
-    g_flash_active = 1;
-    pthread_t tid;
-    if (pthread_create(&tid, NULL, flash_blink_thread, NULL) == 0) g_blink_tid = (pid_t)tid;
-    draw_flash();
+static int unmount_card(void) {
+    if (!umount(CARD)) return 0;
+    /* A card pulled during I/O may already be gone. All image and log
+     * descriptors have been closed; discard the old mount before retry. */
+    return umount2(CARD, MNT_DETACH);
 }
-static void flash_stop(void) {
-    g_flash_active = 0;
-    if (g_blink_tid) { pthread_join((pthread_t)g_blink_tid, NULL); g_blink_tid = 0; }
-    draw_flash();
+
+static int consume_retry_token(const char *device) {
+    if (mkdir(CARD, 0755) && errno != EEXIST) return 0;
+    if (mount_device(device)) return 0;
+    struct stat st;
+    const char *token = CARD "/RETRY.TXT";
+    int retry = !lstat(token, &st) && S_ISREG(st.st_mode) && !st.st_size && !unlink(token);
+    return unmount_card() ? -1 : retry;
+}
+
+/* The card is unmounted while waiting. Require a fresh PLAY press or
+ * observed removal AND a one-shot token. A card already in the slot,
+ * an old retry file at boot or a disconnect alone cannot start a write. */
+static int wait_retry(const char *error, int can_restore) {
+    int fd = open_keys();
+    int gpio = fd < 0;
+    if (gpio) fd = open_button(PLAY_PIN);
+    int up = gpio && can_restore && fd >= 0 ? open_button(UP_PIN) : -1;
+    enum { INSERT, PRESENT, REMOVED } stage = INSERT;
+    int samples = 0, up_samples = 0, absent = 0, redraw = 1, rc = -1;
+    for (;;) {
+        const char *device = card_device();
+        if (device) {
+            if (stage != PRESENT || absent) redraw = 1;
+            absent = 0;
+            if (stage == REMOVED) {
+                int token = consume_retry_token(device);
+                if (token) {
+                    if (token > 0) rc = 0;
+                    break;
+                }
+            }
+            stage = PRESENT;
+        } else if (stage == PRESENT) {
+            if (!absent++) redraw = 1;
+            if (absent == 40) stage = REMOVED;
+        }
+        if (redraw) {
+            if (!device) {
+                draw_failure(error, "INSERT SD THEN PLAY", "NEW: " RETRY_IMG);
+                screen_text(180, 268, 2, MUTED, "NO KEY: RETRY.TXT");
+            } else {
+                if (can_restore && fd >= 0 && (!gpio || up >= 0)) {
+                    screen_clear();
+                    screen_text(180, 66, 3, RED, "STOPPED");
+                    draw_error_text(118, error);
+                    screen_text(180, 168, 2, MUTED, "SAFE TO REMOVE SD");
+                    screen_text(180, 207, 2, AMBER, "PLAY: RETRY");
+                    screen_text(180, 238, 2, AMBER, "VOL+: RESTORE");
+                } else {
+                    draw_failure(error, "SAFE TO REMOVE SD", fd < 0 ? "ADD EMPTY RETRY.TXT" : "PLAY: RETRY");
+                }
+                screen_text(180, 268, 2, MUTED, "NEW: " RETRY_IMG);
+            }
+            if (screen_show(1)) break;
+            redraw = 0;
+        }
+        if (fd >= 0) {
+            int play = button_pressed(fd, gpio, &samples, can_restore);
+            if (!play && up >= 0) {
+                int pressed = button_pressed(up, 1, &up_samples, 0);
+                if (pressed < 0) {
+                    close_keys(up, UP_PIN);
+                    up = -1;
+                    redraw = 1;
+                } else if (pressed) play = PRESS_UP;
+            }
+            if (play > 0 && device) {
+                rc = play;
+                break;
+            }
+            if (play < 0) {
+                close_keys(fd, gpio ? PLAY_PIN : NULL);
+                fd = -1;
+                redraw = 1;
+            }
+        }
+        usleep(50000);
+    }
+    close_keys(fd, gpio ? PLAY_PIN : NULL);
+    close_keys(up, UP_PIN);
+    return rc;
+}
+
+static int show_confirmation(int restore) {
+    screen_clear();
+    screen_text(180, 47, 3, AMBER, restore ? "RESTORE?" : "NEW MAINOS");
+    screen_text(180, 93, 2, WHITE, restore ? "PREVIOUS MAINOS" : RETRY_IMG);
+    screen_text(180, 135, 2, MUTED, "CHECK SHA-256");
+    draw_marquee(168);
+    screen_text(180, 228, 2, AMBER, restore ? "PLAY: RESTORE" : "PLAY: USE IMAGE");
+    screen_text(180, 268, 2, AMBER, "WAIT 45S: CANCEL");
+    return screen_show(1);
+}
+
+/* Only a new physical PLAY press can approve the displayed digest.
+ * The file is reopened and checked after confirmation, never before reuse. */
+static int approve_image(const unsigned char digest[SHA_LEN], int restore) {
+    char sha[65];
+    sha_text(digest, sha);
+    build_marquee(sha);
+    if (show_confirmation(restore)) return 0;
+    int fd = open_keys();
+    int gpio = fd < 0;
+    if (gpio) fd = open_button(PLAY_PIN);
+    if (fd < 0) return 0;
+    int samples = 0, play = 0;
+    int remaining = marquee_ticks() * MARQUEE_STEP_MS;
+    for (int elapsed = 0; elapsed < 45000; elapsed += 50) {
+        usleep(50000);
+        if (!card_device()) break;
+        play = button_pressed(fd, gpio, &samples, 0);
+        if (play) break;
+        remaining -= 50;
+        if (remaining <= 0) {
+            advance_marquee();
+            if (show_confirmation(restore)) break;
+            remaining += marquee_ticks() * MARQUEE_STEP_MS;
+        }
+    }
+    close_keys(fd, gpio ? PLAY_PIN : NULL);
+    return play > 0;
+}
+
+static const char *mount_card(void) {
+    if (mkdir(CARD, 0755) && errno != EEXIST) return "Cannot create SD mount";
+    const char *device = card_device();
+    if (!device || mount_device(device)) return "Cannot mount SD card";
+    mounted = 1;
+    /* Keep stderr live for the complete attempt, including the final status.
+     * Logging failure never changes the durable request or the boot decision. */
+    int log = open(CARD "/disc-recovery.log", O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW |
+                   O_NONBLOCK | O_CLOEXEC, 0644);
+    if (log >= 0 && log != STDERR_FILENO) {
+        dup2(log, STDERR_FILENO);
+        close(log);
+    }
+    static unsigned attempt;
+    clearerr(stderr);
+    fprintf(stderr, "Starting offline MainOS install: attempt=%u device=%s\n", ++attempt, device);
+    if (start_worker()) return "Watchdog unavailable";
+    return NULL;
+}
+
+static int stopped(const char *error) {
+    draw_failure(error, "STAYING IN RECOVERY", "CHECK RECOVERY LOG");
+    screen_show(1);
+    return 1;
+}
+
+static int reboot_main(const char *title) {
+    screen_clear();
+    screen_text(180, 110, 3, GREEN, title);
+    screen_text(180, 175, 2, WHITE, "REBOOTING INTO MAINOS");
+    screen_show(1);
+    sync();
+    sleep(2);
+    execl("/sbin/reboot", "reboot", "-f", (char *)NULL);
+    return stopped("Reboot manually");
+}
+
+/* No SD token or timeout can authorize a return. A pre-erase retry uses
+ * only the original, pinned image; it does not arm a replacement. */
+static int wait_untouched(const char *error) {
+    for (;;) {
+        const char *power = check_power();
+        if (power) {
+            draw_failure(error, "MAINOS UNCHANGED", "CONNECT USB POWER");
+            if (strcmp(error, power)) screen_text(180, 267, 2, MUTED, power);
+            if (screen_show(1)) return -1;
+            sleep(5);
+            continue;
+        }
+
+        draw_failure(error, "MAINOS UNCHANGED", "PLAY: BOOT MAINOS");
+        screen_text(180, 267, 2, MUTED, "VOL+: RETRY");
+        if (screen_show(1)) return -1;
+        /* Open after the message so a previous event cannot authorize either action. */
+        int fd = open_keys();
+        int gpio = fd < 0;
+        if (gpio) fd = open_button(PLAY_PIN);
+        int up = gpio ? open_button(UP_PIN) : -1;
+        int failed = 0;
+        if (gpio && (fd < 0 || up < 0)) {
+            draw_failure(error, "MAINOS UNCHANGED", fd < 0 ? "PLAY INPUT UNAVAILABLE" : "PLAY: BOOT MAINOS");
+            if (up >= 0) screen_text(180, 267, 2, MUTED, "VOL+: RETRY");
+            failed = screen_show(1);
+        }
+        int press = 0, samples = 0, up_samples = 0;
+        while (!failed && !press && (fd >= 0 || up >= 0)) {
+            usleep(50000);
+            if (fd >= 0) press = button_pressed(fd, gpio, &samples, 1);
+            if (!press && up >= 0) {
+                int retry = button_pressed(up, 1, &up_samples, 0);
+                if (retry) press = retry < 0 ? -1 : PRESS_UP;
+            }
+        }
+        close_keys(fd, gpio ? PLAY_PIN : NULL);
+        close_keys(up, UP_PIN);
+        if (failed) return -1;
+        if (press > 0 && !check_power()) return press;
+        if (press <= 0) sleep(2);
+    }
 }
 
 int main(int argc, char **argv) {
-    int preview = argc == 2 && !strcmp(argv[1], "--preview");
-
-    if (preview) {
-        /* Render the install screen to stdout as a PPM for documentation. */
-        screen_clear();
-        screen_text(180, 100, 3, GREEN, "CUSTOM OS");
-        screen_text(180, 150, 2, WHITE, "INSTALLER");
-        screen_text(180, 205, 2, MUTED, "MOUNTING CARD");
+    if (argc == 2 && !strcmp(argv[1], "--preview")) {
+        draw_install(1);
         return screen_preview();
     }
-
-    /* Blank the physical framebuffer FIRST, before any slow work, so the
-     * previous boot's stale frame never lingers while we mount the card. */
-    fb_clear();
-    logline("=== recovery-ui started ===");
-
-    /* Initial screen. */
-    screen_clear();
-    screen_text(180, 100, 3, GREEN, "CUSTOM OS");
-    screen_text(180, 150, 2, WHITE, "INSTALLER");
-    screen_text(180, 205, 2, MUTED, "MOUNTING CARD");
-    screen_show(1);
-
-    if (mount_sdcard() != 0) fail("no SD card with selected image");
-    /* Card is mounted: open the log on it so every later step is recorded and
-     * survives the flash and reboot. */
-    logf = fopen(LOG, "w");
-    if (logf) setvbuf(logf, NULL, _IONBF, 0);
-    logline("SD card mounted; log at %s", LOG);
-
-    /* Resolve WHICH image the user selected in MainOS. The app wrote a
-     * card-relative path to install-file-selection.txt before rebooting; we
-     * resolve it against our own /tmp/sdcard mount. Without the file we fall
-     * back to the legacy rootfs.squashfs default. */
-    apply_selection();
-
-    long long size = validate_image();
-
-    /* Capture the real on-device /proc/mtd so the format and names are visible
-     * in the log, then resolve via FiiO's proven helper. */
-    dump_proc_mtd();
-    char rootfs_dev[32], ota_dev[32];
-    if (mtd_dev("rootfs", rootfs_dev, sizeof rootfs_dev)) fail("rootfs partition not found");
-    if (mtd_dev("ota", ota_dev, sizeof ota_dev)) fail("ota partition not found");
-    logline("target %s, ota flag %s", rootfs_dev, ota_dev);
-
-    pid_t wd = feed_watchdog();
-
-    /* Erase + write MainOS. Blink the screen during. The write is done in
-     * 1 MiB chunks with nandwrite so we can log real progress to the card. */
-    logline("erasing %s", rootfs_dev);
-    flash_start();   /* begin blinking FLASHING for the whole erase+write */
-    char cmd[256];
-    /* flash_erase prints its own progress to stderr; record it on the card. */
-    snprintf(cmd, sizeof cmd, "flash_erase %s 0 0 2>>%s", rootfs_dev, LOG);
-    if (run(cmd) != 0) { stop_watchdog(wd); fail("flash_erase failed"); }
-    logline("erase complete");
-
-    /* Write the whole image in a single nandwrite so bad-block skipping works
-     * across the entire image (same as FiiO's own flow). nandwrite prints
-     * live progress to stderr; we tee that into the SD-card log so the write
-     * progress is recorded throughout. */
-    logline("writing image to %s (%lld bytes)", rootfs_dev, size);
-    {
-        /* Run nandwrite, appending its progress output to the card log. The
-         * progress lines (page/block writes) land in disc-recovery.log. The
-         * image path is quoted so a filename with spaces is handled. */
-        char wcmd[384];
-        snprintf(wcmd, sizeof wcmd,
-                 "nandwrite -m -p --input-size=%lld %s \"%s\" 2>>%s",
-                 size, rootfs_dev, img_path, LOG);
-        int rc = run(wcmd);
-        if (rc != 0) { stop_watchdog(wd); fail("nandwrite failed"); }
+    if (argc == 2 && !strcmp(argv[1], "--preview-failure")) {
+        draw_failure("Image changed on SD", "MAINOS UNCHANGED", "PLAY: BOOT MAINOS");
+        return screen_preview();
     }
-    run("sync");
-    flash_stop();    /* erase+write done; stop the FLASHING blink */
-    logline("write complete, %lld bytes written", size);
-
-    /* Verify readback head + tail against the source. */
-    logline("verifying readback");
-    screen_clear();
-    screen_text(180, 120, 3, GREEN, "VERIFYING");
-    screen_text(180, 180, 2, MUTED, "READBACK CHECK");
-    screen_show(1);
-
-    char verify_cmd[560];
-    /* Head */
-    snprintf(verify_cmd, sizeof verify_cmd,
-             "A=$(dd if=\"%s\" bs=1 count=%d 2>/dev/null | sha256sum | awk '{print $1}'); "
-             "B=$(nanddump -s 0 -l %d -a %s 2>/dev/null | sha256sum | awk '{print $1}'); "
-             "[ -n \"$A\" ] && [ \"$A\" = \"$B\" ]",
-             img_path, VERIFY, VERIFY, rootfs_dev);
-    if (run(verify_cmd) != 0) { stop_watchdog(wd); fail("readback mismatch (head)"); }
-    logline("head readback OK");
-
-    long long tail_off = size - VERIFY;
-    if (tail_off < 0) tail_off = 0;
-    snprintf(verify_cmd, sizeof verify_cmd,
-             "A=$(dd if=\"%s\" bs=1 skip=%lld count=%d 2>/dev/null | sha256sum | awk '{print $1}'); "
-             "B=$(nanddump -s %lld -l %d -a %s 2>/dev/null | sha256sum | awk '{print $1}'); "
-             "[ -n \"$A\" ] && [ \"$A\" = \"$B\" ]",
-             img_path, tail_off, VERIFY, tail_off, VERIFY, rootfs_dev);
-    if (run(verify_cmd) != 0) { stop_watchdog(wd); fail("readback mismatch (tail)"); }
-    logline("tail readback OK");
-
-    /* The selected image flashed and verified cleanly. Remove the selection
-     * file so a later boot never re-flashes a stale selection; the MainOS app
-     * writes a fresh one for each install. */
-    if (remove(SELECTION) == 0) logline("selection file removed after readback OK");
-    else logline("could not remove selection file: %s", strerror(errno));
-    run("sync");
-
-    /* Flip the boot flag back to MainOS: write "ota:kernel" to the ota mtd. */
-    logline("flipping boot flag to MainOS");
-    snprintf(cmd, sizeof cmd, "flash_erase %s 0 1", ota_dev);
-    if (run(cmd) != 0) { stop_watchdog(wd); fail("cannot erase ota flag"); }
-    snprintf(cmd, sizeof cmd, "printf '%%-256s' 'ota:kernel' | nandwrite -s 0 -p %s -", ota_dev);
-    if (run(cmd) != 0) { stop_watchdog(wd); fail("cannot write boot flag"); }
-
-    stop_watchdog(wd);
-    run("sync");
-    if (logf) fclose(logf);
-
-    /* Done. */
-    screen_clear();
-    screen_text(180, 110, 3, GREEN, "DONE");
-    screen_text(180, 170, 2, WHITE, "REBOOTING");
-    screen_text(180, 220, 2, MUTED, "MAINOS INSTALL OK");
-    screen_show(1);
-    sleep(2);
-    logline("INSTALL OK, rebooting into MainOS");
-    run("reboot -f");
-    return 0;
+    if (argc != 1) return 1;
+    const char *error = device_lock(1);
+    if (error) return stopped(error);
+    enum install_state state = install_state();
+    if (state == NO_REQUEST) {
+        device_unlock();
+        return STOCK_BOOT;
+    }
+    fb_clear();
+    if (state == INVALID_REQUEST) return stopped("Invalid install record");
+    int console = dup(STDERR_FILENO);
+    int retry = state != READY;
+    struct retry_image choice = {0};
+    error = state == CHECKING ? "Image check interrupted" : "Previous attempt stopped";
+    for (;;) {
+        if (retry && state != RUNNING) {
+            int press = wait_untouched(error);
+            if (press < 0) return 1;
+            if (press == PRESS_PLAY) {
+                const char *reason = cancel_install();
+                return reason ? stopped(reason) : reboot_main("CANCELLED");
+            }
+        } else if (retry && choice.action != APPROVED_REPLACEMENT) {
+            int press = wait_retry(error, main_backup_sha(choice.sha));
+            if (press < 0) return stopped("Cannot prepare retry");
+            if (press == PRESS_UP) {
+                if (!approve_image(choice.sha, 1)) continue;
+                choice.action = RESTORE_PREVIOUS;
+            }
+        }
+        restoring = choice.action == RESTORE_PREVIOUS;
+        draw_install(1);
+        if (screen_show(1)) return 1;
+        error = install_main(retry ? &choice : NULL, mount_card);
+        if (mounted) {
+            stop_worker();
+            fprintf(stderr, "Install: %s\n", error ? error : "verified; booting MainOS");
+            fsync(STDERR_FILENO);
+            if (console < 0 || dup2(console, STDERR_FILENO) < 0) close(STDERR_FILENO);
+            if (unmount_card()) return stopped("Cannot unmount SD");
+            mounted = 0;
+        }
+        if (!error) break;
+        state = install_state();
+        if (state != READY && state != CHECKING && state != RUNNING) return stopped(error);
+        retry = 1;
+        if (choice.action == REVIEW_REPLACEMENT && approve_image(choice.sha, 0)) {
+            choice.action = APPROVED_REPLACEMENT;
+        } else {
+            choice.action = RETRY_ORIGINAL;
+        }
+    }
+    if (console >= 0) close(console);
+    return reboot_main(restoring ? "RESTORED" : "VERIFIED");
 }

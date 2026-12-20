@@ -12,49 +12,21 @@
 #include <time.h>
 #include <unistd.h>
 #include "../snowsky-disc-sdk/include/disc_hw.h"
-#include "../snowsky-disc-sdk/include/display.h"
+#include "ui.h"
 #include "verify.h"
 #include "session.h"
+#include "recovery-id.h"
 
-#define CARD "/tmp/sdcard"
 #define INPUT "update.zip"
-#define ROOTFS "rootfs.squashfs"
-#define RECOVERY_IMG "recovery-rootfs.squashfs"
-/* The app folder on the card (this zip extracts to this name). Used to build
- * a card-relative path for files selected inside the app folder, which the
- * recovery resolves against its own /tmp/sdcard mount. */
-#define APP_FOLDER "disc-custom-firmware-installer"
 #define PRODUCT "SNOWSKY_DISC"
 #define VERSION_FILE "/etc/product_version/version.in"
-/* Partition capacities from the device NAND table: MainOS rootfs 128 MiB,
- * recovery rootfs 25 MiB. Keep a small margin so a borderline image is
- * rejected before we erase anything. */
-#define MAIN_MAX (120LL * 1024 * 1024)
-#define RECOV_MAX (24LL * 1024 * 1024)
-#define FLAG_RECOVERY "ota:kernel2"
-#define FLAG_MAIN "ota:kernel"
 
 /* Candidates offered for installation: plain *.squashfs MainOS images found
  * in the app folder (cwd) or at the SD-card root. The recovery image is not a
  * MainOS payload, so it is never offered. */
 #define MAX_CANDIDATES 16
-#define NAME_MAX_LEN 96
-/* Marquee geometry: the filename is drawn at scale 2 (12 screen px per
- * character cell). The visible window is the circle's chord at the filename's
- * y (~312px = 156 two-px columns). Long names scroll through this window;
- * short names are shown static (no scroll). */
-#define MARQUEE_SCALE 2
-#define MARQUEE_CELL 12            /* 6 chars * 2 scale px per cell */
-/* The filename band sits at y=96..109, where the 360px circle's chord is
- * ~318px. A 150-word window = 300px fits inside that chord with ~9px margin
- * each side, so glyphs are never cut by the round border. 156 words (312px)
- * was too wide and clipped at the edges. */
-#define MARQUEE_WIN_WORDS 150      /* 300px window, inside the ~318px chord */
-#define MARQUEE_BUF_WORDS (MAX_CANDIDATES > 0 ? (NAME_MAX_LEN * 6 + 24) : 0)
-/* Pre-rendered marquee source for the highlighted candidate, rebuilt when the
- * selection changes. */
-static unsigned g_marquee[MARQUEE_BUF_WORDS];
-static int g_marquee_words;        /* words used by the current name */
+#define NAME_MAX_LEN MARQUEE_CHARS
+
 typedef struct {
     char path[280];    /* full path used for the flash (dir + 255-byte name + slack) */
     char name[NAME_MAX_LEN]; /* basename shown on screen */
@@ -73,11 +45,14 @@ static void add_candidate(const char *dir, const char *base, int from_card) {
     if (baselen >= NAME_MAX_LEN) return; /* too long to display safely */
     const char *ext = strrchr(base, '.');
     if (!ext || strcasecmp(ext, ".squashfs")) return;
-    if (!strcasecmp(base, RECOVERY_IMG)) return; /* recovery, not a payload */
+    if (!strcasecmp(base, RECOVERY_IMG) || (from_card && !strcasecmp(base, RETRY_IMG))) return;
     int n = g_ncand;
     /* dir is "." or CARD ("/tmp/sdcard"); base is < NAME_MAX_LEN. Both fit. */
     snprintf(g_cand[n].path, sizeof g_cand[n].path, "%s/%s", dir, base);
-    memcpy(g_cand[n].name, base, baselen);
+    /* The SDK's marquee expects one ASCII glyph per byte. Keep the actual
+     * path untouched, including any bytes the display can't represent. */
+    for (size_t i = 0; i < baselen; ++i)
+        g_cand[n].name[i] = (unsigned char)base[i] < 128 ? base[i] : '?';
     g_cand[n].name[baselen] = '\0';
     g_cand[n].from_card = from_card;
     g_ncand++;
@@ -109,23 +84,12 @@ static int scan_candidates(void) {
     return g_ncand;
 }
 
-enum { WHITE = 0xf3f7fa, MUTED = 0x98b2ca, GREEN = 0x6eebbd, AMBER = 0xffc674 };
-
-/* Diagnostic log written to the card so a crash leaves a trace of the last
- * step reached. Every line is flushed immediately. Also records free memory
- * at each step so we can see if an OOM is the cause. Logs go to the SD card
- * first; if the card is not mounted/writable yet, we fall back to tmpfs so a
- * crash ALWAYS leaves a trace (the user can pull it after a reboot). */
+/* Sync each applet diagnostic and include memory headroom for OOM reports. */
 static const char *LAST_STEP = "start";
 static void dlog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void dlog(const char *fmt, ...) {
-    static FILE *logf = NULL;
-    if (!logf) {
-        logf = fopen(CARD "/disc-install.log", "a");
-        if (!logf) logf = fopen("/tmp/disc-install.log", "a"); /* tmpfs fallback */
-        if (!logf) return;
-        setvbuf(logf, NULL, _IONBF, 0);
-    }
+    FILE *logf = installer_log();
+    if (!logf) return;
     va_list ap;
     va_start(ap, fmt);
     fprintf(logf, "[%ld] ", (long)time(NULL));
@@ -191,49 +155,34 @@ static void frame(const char *title, const char *one, const char *two,
     screen_text(180, 252, 2, AMBER, action);
 }
 
-/* Backup-choice screen shown when a recovery backup already exists on the
- * card. Play replaces the backup, -vol skips and flashes directly, +vol exits. */
-static void backup_frame(void) {
-    screen_clear();
-    /* Title at y=60 (scale 3, 21px tall -> 60..81) clears the circle edge with
-     * ~13px margin; body and actions shifted down to match, all inside. */
-    screen_text(180, 60, 3, GREEN, "BACKUP EXISTS");
-    screen_text(180, 108, 2, MUTED, "RECOVERY ON CARD");
-    screen_text(180, 148, 2, WHITE, "REPLACE IT?");
-    screen_text(180, 206, 2, AMBER, "PLAY: REPLACE");
-    screen_text(180, 238, 2, AMBER, "VOL-: SKIP");
-    screen_text(180, 270, 2, MUTED, "VOL+: EXIT");
-}
-
-/* Action screen: title, CRC fingerprint, two info lines, then the two button
- * actions (play installs, +vol exits). The restore option lives on the
- * first-run decision screen, not here. */
-static void action_frame(const char *crc) {
+static void action_frame(void) {
     screen_clear();
     screen_text(180, 40, 3, GREEN, "CUSTOM OS");
-    screen_text(180, 84, 2, MUTED, crc);          /* "CRC:xxxxxxxx" */
-    screen_text(180, 124, 2, WHITE, "WRITES RECOVERY");
-    screen_text(180, 160, 2, WHITE, "THEN MAINOS");
+    screen_text(180, 78, 2, MUTED, "SHA-256");
+    draw_marquee(108);
+    screen_text(180, 148, 2, WHITE, "REPLACES RECOVERY");
+    screen_text(180, 178, 2, WHITE, "THEN MAINOS");
     screen_text(180, 224, 2, AMBER, "PLAY: INSTALL");
     screen_text(180, 256, 2, MUTED, "VOL+: EXIT");
 }
 
 static int stop(const char *message) {
-    frame("Not staged", message, "", "No changes made", "Returning to player");
+    dlog("Stopped: %s", message);
+    frame("Stopped", "", "", "Check install log", "Returning to player");
+    draw_error_text(128, message);
     if (!screen_show(1)) sleep(6);
     return 1;
 }
 
-/* User actions. Play installs; +vol exits; -vol is ignored on the install
- * screen (restore lives on the first-run decision screen). */
-enum action { ACT_NONE = 0, ACT_PLAY, ACT_VOL_UP, ACT_VOL_DOWN };
+/* Keys are interpreted by the current screen. */
+enum action { ACT_NONE = 0, ACT_PLAY, ACT_VOL_UP, ACT_VOL_DOWN, ACT_EXIT };
 
 /* Wait up to ~30s for a key press. Returns the logical action, or ACT_NONE on
  * timeout. Opens the key device once and reads press events only. */
 static enum action wait_action(void) {
-    if (screen_show(1)) return ACT_NONE;
+    if (screen_show(1)) return ACT_EXIT;
     int keys = disc_hw_keys_open();
-    if (keys < 0) return ACT_NONE;
+    if (keys < 0) return ACT_EXIT;
     enum action result = ACT_NONE;
     for (int i = 0; i < 600; ++i) {
         unsigned code;
@@ -253,124 +202,57 @@ static enum action wait_action(void) {
     return result;
 }
 
-/* First screen of the app: ask what to do BEFORE any image selection, so the
- * user always has an exit and a restore option up front. PLAY proceeds to the
- * image selection, VOL- restores the stock recovery from the backup (only
- * offered when one exists), VOL+ exits. */
-static void decision_frame(int has_restore) {
+/* Both recovery actions are available before MainOS image selection. */
+static void decision_frame(void) {
     screen_clear();
-    screen_text(180, 40, 3, GREEN, "CUSTOM OS");
-    screen_text(180, 110, 2, WHITE, "INSTALL CUSTOM OS");
-    if (has_restore) {
-        screen_text(180, 150, 2, WHITE, "OR RESTORE RECOVERY");
-        screen_text(180, 208, 2, AMBER, "PLAY: INSTALL");
-        screen_text(180, 240, 2, AMBER, "VOL-: RESTORE");
-        screen_text(180, 272, 2, MUTED, "VOL+: EXIT");
-    } else {
-        screen_text(180, 224, 2, AMBER, "PLAY: INSTALL");
-        screen_text(180, 256, 2, MUTED, "VOL+: EXIT");
-    }
+    screen_text(180, 51, 3, GREEN, "CUSTOM OS");
+    screen_text(180, 123, 2, AMBER, "PLAY: INSTALL OS");
+    screen_text(180, 174, 2, AMBER, "VOL-: RECOVERY");
+    screen_text(180, 235, 2, MUTED, "VOL+: EXIT");
 }
 
-/* Write the stock recovery back from the card backup, then reboot to
- * MainOS. Shared by the first-run decision screen and the install screen. */
-static int restore_and_reboot(const char *backup) {
-    frame("Restoring", "Writing stock", "recovery from", "backup", "Do not power off");
-    screen_show(1);
-    dlog("restore: start -> %s", backup);
-    const char *reason = restore_recovery(backup);
+static void recovery_frame(int have_backup) {
+    screen_clear();
+    screen_text(180, 51, 3, GREEN, "RECOVERY");
+    screen_text(180, 104, 2, WHITE, "MAINOS UNCHANGED");
+    screen_text(180, 151, 2, AMBER, "PLAY: REINSTALL");
+    screen_text(180, 197, 2, have_backup ? AMBER : MUTED,
+                have_backup ? "VOL-: RESTORE STOCK" : "NO STOCK BACKUP");
+    screen_text(180, 252, 2, MUTED, "VOL+: EXIT");
+}
+
+static int restore_and_reboot(void) {
+    frame("Restoring", "Checking backup", "and restoring", "stock recovery", "Do not power off");
+    if (screen_show(1)) return 1;
+    dlog("restore: start -> %s", BACKUP);
+    const char *reason = restore_recovery();
     if (reason) { dlog("restore: failed: %s", reason); return stop(reason); }
     dlog("restore: done, rebooting");
     sync();
-    frame("Rebooting", "Booting stock", "recovery restored", "from SD card", "Keep card inserted");
+    frame("Rebooting", "Stock recovery", "verified", "Booting MainOS", "Keep card inserted");
     screen_show(1);
     sleep(2);
-    system("reboot -f");
-    return 0;
+    return system("reboot -f") ? stop("Reboot manually") : 0;
 }
 
-/* Show the first-run decision screen and wait for the choice. Returns 0 when
- * the user chose (check *restore), 1 to exit, -1 if the screen died. */
-static int ask_first(int *restore) {
-    char backup[128];
-    snprintf(backup, sizeof backup, CARD "/recovery-backup.mtd");
-    int have_backup = !access(backup, F_OK);
-    *restore = 0;
-    decision_frame(have_backup);
-    if (screen_show(1)) return -1;
-    dlog("app: first-run decision shown (have_backup=%d)", have_backup);
-    for (;;) {
-        enum action act = wait_action();
-        if (act == ACT_PLAY) { dlog("app: user chose install"); return 0; }
-        if (act == ACT_VOL_UP) { dlog("app: user exited (+vol)"); return 1; }
-        if (act == ACT_VOL_DOWN && have_backup) {
-            *restore = 1;
-            dlog("app: user chose restore (-vol)");
-            return 0;
-        }
-        /* ACT_NONE (timeout): re-show so it never blanks, keep waiting. */
-        if (act == ACT_NONE) {
-            decision_frame(have_backup);
-            if (screen_show(1)) return -1;
-        }
-    }
-}
-
-/* Rebuild the marquee source buffer for the highlighted candidate. Returns the
- * number of words the name occupies (0 if it fits without scrolling). */
-static int build_marquee(int idx) {
-    g_marquee_words = screen_text_buf(g_marquee, (int)sizeof g_marquee / sizeof g_marquee[0],
-                                      g_cand[idx].name);
-    return g_marquee_words;
-}
-
-/* Selection screen for choosing which squashfs to install. Shows the
- * highlighted file's name, its index, and the three button actions. Long names
- * are drawn as a marquee: start is the buffer word offset that scrolls through
- * the centered window; 0 means "show from the beginning" (used for names that
- * fit without scrolling). idx is 0-based; total is the candidate count. */
-static void select_frame(int idx, int total, int start) {
+static void select_frame(int idx) {
     char title[24];
-    snprintf(title, sizeof title, "SELECT %d/%d", idx + 1, total);
+    snprintf(title, sizeof title, "SELECT %d/%d", idx + 1, g_ncand);
     screen_clear();
     screen_text(180, 40, 3, GREEN, title);
-    if (g_marquee_words > MARQUEE_WIN_WORDS) {
-        /* Long name: scroll a chord-wide window over the pre-rendered buffer,
-         * clipped to the circle so nothing spills past the round edge. */
-        screen_blit(g_marquee, g_marquee_words, start, MARQUEE_WIN_WORDS, 96, WHITE);
-    } else {
-        /* Fits: draw the whole name centered, no scroll. */
-        char shown[NAME_MAX_LEN + 1];
-        snprintf(shown, sizeof shown, "%s", g_cand[idx].name);
-        screen_text(180, 96, 2, WHITE, shown);
-    }
+    draw_marquee(96);
     screen_text(180, 140, 2, MUTED, g_cand[idx].from_card ? "SD CARD" : "APP FOLDER");
-    screen_text(180, 200, 2, AMBER, "PLAY: INSTALL");
-    screen_text(180, 232, 2, AMBER, "VOL+: NEXT");
-    screen_text(180, 264, 2, AMBER, "VOL-: PREV");
+    screen_text(180, 182, 2, AMBER, "PLAY: SELECT");
+    screen_text(180, 214, 2, AMBER, "VOL+: NEXT");
+    screen_text(180, 246, 2, AMBER, "VOL-: PREV");
+    screen_text(180, 278, 2, MUTED, "HOLD POWER: EXIT");
 }
-
-/* Maximum scroll offset for the marquee: the name must stay fully visible by
- * scrolling, so the window can advance until its last word reaches the name's
- * end. 0 when the name fits without scrolling. */
-static int marquee_max_start(void) {
-    if (g_marquee_words <= MARQUEE_WIN_WORDS) return 0;
-    return g_marquee_words - MARQUEE_WIN_WORDS;
-}
-
-/* Readable marquee pacing. One scroll step is one character cell (6 buffer
- * words = 12 screen px). The marquee ping-pongs: it scrolls to the end, holds
- * so the tail is readable, scrolls back, holds at the start. A key press is
- * checked every step and breaks out immediately. */
-#define MARQUEE_STEP_WORDS 6       /* one character cell per step */
-#define MARQUEE_STEP_MS 110        /* ~9 steps/s: readable, not a smear */
-#define MARQUEE_HOLD_STEPS 8       /* pause ~0.9s at each end */
 
 /* Poll the nonblocking key fd once. Returns the action or ACT_NONE. */
 static enum action poll_key(int keys) {
-    if (keys < 0) return ACT_NONE;
     unsigned code; int value;
     if (disc_hw_keys_read(keys, &code, &value) == 1 && value == 1) {
+        if (code == 264) return ACT_EXIT;
         switch (disc_hw_key_from_code(code)) {
             case DISC_KEY_PLAY:        return ACT_PLAY;
             case DISC_KEY_VOLUME_UP:   return ACT_VOL_UP;
@@ -381,64 +263,60 @@ static enum action poll_key(int keys) {
     return ACT_NONE;
 }
 
-/* Cycle through the detected squashfs candidates with +vol (next) and -vol
- * (prev); play confirms the highlighted one and returns its full path in
- * out. Long names scroll as a readable ping-pong marquee while the user
- * waits. Returns 0 on selection, 1 if the screen died. */
+/* Hold both ends without repainting identical frames or blocking input.
+ * Both the text and the window span whole cells, so the last step lands
+ * exactly on the final character. Short lines refresh every 30 seconds. */
+static enum action wait_marquee(int keys) {
+    if (screen_show(1)) return ACT_EXIT;
+    int ticks = marquee_ticks();
+    for (int i = 0; i < (ticks ? ticks : 600); ++i) {
+        usleep(ticks ? MARQUEE_STEP_MS * 1000 : 50000);
+        enum action act = poll_key(keys);
+        if (act != ACT_NONE) return act;
+    }
+    advance_marquee();
+    return ACT_NONE;
+}
+
 static int pick_image(char *out, size_t out_len) {
+    int keys = disc_hw_keys_open();
+    if (keys < 0) return 1;
     int idx = 0;
-    int start = 0;                 /* current marquee scroll offset (words) */
-    build_marquee(idx);
-    int maxstart = marquee_max_start();
+    build_marquee(g_cand[idx].name);
     for (;;) {
-        select_frame(idx, g_ncand, start);
-        if (screen_show(1)) return 1;
-        int keys = disc_hw_keys_open();
-        enum action act = ACT_NONE;
-        if (maxstart > 0) {
-            /* Animate the marquee: ping-pong, one cell per step, holding at
-             * each end. Re-show every step; a key press ends the animation. */
-            int dir = 1, hold = 0;
-            while (act == ACT_NONE) {
-                if (hold > 0) {
-                    hold--;
-                } else {
-                    start += dir * MARQUEE_STEP_WORDS;
-                    if (start >= maxstart) { start = maxstart; dir = -1; hold = MARQUEE_HOLD_STEPS; }
-                    else if (start <= 0)    { start = 0;        dir = 1;  hold = MARQUEE_HOLD_STEPS; }
-                }
-                select_frame(idx, g_ncand, start);
-                if (screen_show(1)) { close(keys); return 1; }
-                act = poll_key(keys);
-                if (act == ACT_NONE) usleep(MARQUEE_STEP_MS * 1000);
-            }
-        } else {
-            /* Name fits: static screen, just wait for a key up to ~30s. */
-            for (int tick = 0; tick < 600 && act == ACT_NONE; ++tick) {
-                act = poll_key(keys);
-                if (act == ACT_NONE) usleep(50000);
-            }
-        }
-        if (keys >= 0) close(keys);
-        if (act == ACT_PLAY) {
+        select_frame(idx);
+        enum action act = wait_marquee(keys);
+        if (act == ACT_NONE) continue;
+        if (act == ACT_EXIT || act == ACT_PLAY) {
+            close(keys);
+            if (act == ACT_EXIT) return 1;
             dlog("custom_install: selected candidate %d -> %s", idx, g_cand[idx].path);
             snprintf(out, out_len, "%s", g_cand[idx].path);
             return 0;
         }
-        if (act == ACT_VOL_UP)   { idx = (idx + 1) % g_ncand; start = 0; build_marquee(idx); maxstart = marquee_max_start(); }
-        else if (act == ACT_VOL_DOWN) { idx = (idx - 1 + g_ncand) % g_ncand; start = 0; build_marquee(idx); maxstart = marquee_max_start(); }
-        /* timeout with no key: loop re-shows and keeps animating */
+        idx = (idx + (act == ACT_VOL_UP ? 1 : g_ncand - 1)) % g_ncand;
+        build_marquee(g_cand[idx].name);
     }
 }
 
 static int current_version(struct versions *v) {
     FILE *f = fopen(VERSION_FILE, "r");
     if (!f) return 0;
-    char os[16];
-    int fields = fscanf(f, "PRODUCT=" PRODUCT "\nMAIN_OS_VER=%6d\nRECOVERY_OS_VER=%6d\nOS_TYPE=%15s",
-                        &v->main_os, &v->recovery, os);
+    /* Only signed OTA downgrade protection needs the reported recovery
+     * version. Custom MainOS builds may omit it or report a non-number. */
+    char line[128], os[16];
+    int ok = fscanf(f, "PRODUCT=" PRODUCT "\nMAIN_OS_VER=%6d\n", &v->main_os) == 1 &&
+             fgets(line, sizeof line, f);
+    v->recovery = -1;
+    if (ok && !strncmp(line, "RECOVERY_OS_VER=", sizeof "RECOVERY_OS_VER=" - 1)) {
+        int version;
+        char extra;
+        if (sscanf(line, "RECOVERY_OS_VER=%6d %c", &version, &extra) == 1 && version > 0)
+            v->recovery = version;
+        ok = fgets(line, sizeof line, f) != NULL;
+    }
     fclose(f);
-    return fields == 3 && !strcmp(os, "MAIN_OS");
+    return ok && sscanf(line, "OS_TYPE=%15s", os) == 1 && !strcmp(os, "MAIN_OS");
 }
 
 /* The recovery image ships beside the executable inside the app folder. */
@@ -454,167 +332,95 @@ static const char *recovery_path(char *out, size_t out_len) {
     return "Missing recovery-rootfs.squashfs";
 }
 
-/* Build a CARD-RELATIVE path for the selected image and write it to the card
- * so the recovery flashes exactly this file. The absolute path differs between
- * MainOS and recovery: the SD card may be mounted at a different location (or
- * a symlink) in each OS, and the app's cwd is the app folder, not a fixed
- * path. A card-RELATIVE path is the only one valid in both, because recovery
- * mounts the card at /tmp/sdcard and resolves the selection as
- * /tmp/sdcard/<relpath>.
- *
- * To be robust against the card being mounted elsewhere or via a symlink in
- * MainOS, we resolve BOTH the selected file and the card root with realpath()
- * and compute the relative path between the two canonical paths. This works
- * whether the file is at the card root or inside the app folder, and does not
- * assume the MainOS mount point equals the recovery one.
- *
- * Returns 0 on success, non-zero if the path could not be made card-relative. */
-static int write_selection(const char *rootfs) {
-    char realfile[280], realcard[280], relbuf[280];
-    /* Canonical absolute path of the selected image in THIS (MainOS) view. */
-    if (!realpath(rootfs, realfile)) {
-        dlog("selection: realpath(%s) failed: %s", rootfs, strerror(errno));
-        return 1;
+static int confirm_install(const char *rootfs, const struct image *payload,
+                           const struct image *recovery, int preview) {
+    char sha[65];
+    sha_text(payload->sha, sha);
+    dlog("selected %s sha256=%s", rootfs, sha);
+    build_marquee(sha);
+    if (preview) {
+        action_frame();
+        return screen_preview();
     }
-    /* Canonical absolute path of the card root in THIS view. If /tmp/sdcard is
-     * not resolvable, fall back to the literal CARD so we still try. */
-    if (!realpath(CARD, realcard)) snprintf(realcard, sizeof realcard, "%s", CARD);
-    dlog("selection: realfile='%s' realcard='%s'", realfile, realcard);
 
-    const char *rel;
-    size_t clen = strlen(realcard);
-    if (!strncmp(realfile, realcard, clen) && realfile[clen] == '/') {
-        /* The file is under the card root: strip the card prefix. */
-        rel = realfile + clen + 1;
-    } else {
-        /* The file is NOT under the canonical card root (e.g. the app folder is
-         * a different mount). Map it to the app folder on the card by name. */
-        const char *base = strrchr(realfile, '/');
-        base = base ? base + 1 : realfile;
-        snprintf(relbuf, sizeof relbuf, "%s/%s", APP_FOLDER, base);
-        rel = relbuf;
-    }
-    while (*rel == '/') rel++;
-    if (!*rel || !strcmp(rel, "..") || !strncmp(rel, "../", 3)) {
-        dlog("selection: refusing unsafe relpath '%s'", rel);
-        return 1;
-    }
-    /* Write the selection file to the CARD ROOT (the canonical realcard we
-     * resolved above), NOT to a hardcoded /tmp/sdcard path. The card is the
-     * only filesystem shared between MainOS and recovery, so writing to the
-     * real card root guarantees the recovery (which mounts the card at
-     * /tmp/sdcard) finds it, even if MainOS mounts the card elsewhere. */
-    char selfile[300];
-    snprintf(selfile, sizeof selfile, "%s/%s", realcard, "install-file-selection.txt");
-    FILE *f = fopen(selfile, "w");
-    if (!f) { dlog("selection: cannot open %s: %s", selfile, strerror(errno)); return 1; }
-    fprintf(f, "%s\n", rel);
-    fclose(f);
+    int keys = disc_hw_keys_open();
+    if (keys < 0) return 1;
+    enum action act;
+    do {
+        action_frame();
+        act = wait_marquee(keys);
+    } while (act == ACT_NONE || act == ACT_VOL_DOWN);
+    close(keys);
+    if (act != ACT_PLAY) return 0;
+    frame("Installing", "Checking backup", "Writing and verifying",
+          "recovery", "Do not power off");
+    if (screen_show(1)) return 1;
+    set_step("install-recovery");
+    const char *reason = prepare_install(rootfs, payload, recovery);
+    if (reason) return stop(reason);
+    dlog("Verified recovery and armed MainOS install");
+    frame("Rebooting", "Recovery verified", "Next: MainOS", "", "Keep card inserted");
+    screen_show(1);
     sync();
-    dlog("selection: wrote card-relative path '%s' to %s", rel, selfile);
+    sleep(2);
+    return system("reboot -f") ? stop("Reboot manually") : 0;
+}
+
+static struct image recovery;
+
+static const char *open_packaged_recovery(int preview) {
+    char recpath[128], sha[65];
+    const char *reason = recovery_path(recpath, sizeof recpath);
+    if (!reason) reason = image_open(&recovery, recpath, RECOV_MAX);
+    if (reason) return reason;
+    sha_text(recovery.sha, sha);
+    if (strcmp(sha, PACKAGED_RECOVERY_SHA)) reason = "Wrong recovery image";
+    if (!reason && !preview) reason = image_check_boot(&recovery, 1);
+    if (reason) close(recovery.fd);
+    return reason;
+}
+
+static int recovery_menu(void) {
+    struct stat st;
+    int have_backup = !lstat(BACKUP, &st) && S_ISREG(st.st_mode);
+    recovery_frame(have_backup);
+    enum action act = wait_action();
+    if (act == ACT_VOL_DOWN && have_backup) return restore_and_reboot();
+    if (act != ACT_PLAY) return 0;
+
+    frame("Reinstall?", "Bundled recovery only", "MainOS unchanged",
+          "VOL+: Exit", "PLAY: Confirm");
+    if (wait_action() != ACT_PLAY) return 0;
+    frame("Recovery", "Checking package", "Writing and verifying",
+          "recovery only", "Do not power off");
+    if (screen_show(1)) return 1;
+    set_step("reinstall-recovery");
+    const char *reason = open_packaged_recovery(0);
+    if (reason) return stop(reason);
+    reason = reinstall_recovery(&recovery);
+    close(recovery.fd);
+    if (reason) return stop(reason);
+    dlog("Reinstalled and verified recovery only");
+    frame("Verified", "Recovery reinstalled", "MainOS unchanged", "", "Returning to player");
+    screen_show(1);
+    sleep(3);
     return 0;
 }
 
-/* Validate both images before any write, then show the warning and install:
- * flash the custom recovery to the recovery partition, flip the boot flag to
- * recovery, and reboot. The custom recovery then flashes the selected image to
- * MainOS offline. */
 static int custom_install(const char *rootfs, int preview) {
-    char recpath[128], rdigest[21], mdigest[21];
-    set_step("custom-install-enter");
-    dlog("custom_install: enter rootfs=%s preview=%d", rootfs, preview);
-    const char *reason = recovery_path(recpath, sizeof recpath);
-    if (reason) { dlog("custom_install: recovery_path failed: %s", reason); return stop(reason); }
-    dlog("custom_install: recovery_path ok -> %s", recpath);
-    set_step("crc-recovery");
-    reason = inspect_image(recpath, RECOV_MAX, rdigest);
-    if (reason) { dlog("custom_install: rec inspect failed: %s", reason); return stop(reason); }
-    dlog("custom_install: rec inspect ok %s", rdigest);
-    set_step("crc-main");
-    reason = inspect_image(rootfs, MAIN_MAX, mdigest);
-    if (reason) { dlog("custom_install: main inspect failed: %s", reason); return stop(reason); }
-    dlog("custom_install: main inspect ok %s", mdigest);
-    /* Offer the restore action only when a stock recovery backup exists. */
-    char backup[128];
-    snprintf(backup, sizeof backup, CARD "/recovery-backup.mtd");
-    int have_backup = !access(backup, F_OK);
-
-    /* Label the fingerprint so it is clearly a CRC, not a version or hash. */
-    char crc[32];
-    snprintf(crc, sizeof crc, "CRC:%s", mdigest);
-    action_frame(crc);
-    if (preview) return screen_preview();
-
-    enum action act;
-    for (;;) {
-        act = wait_action();
-        if (act == ACT_PLAY) break;
-        if (act == ACT_VOL_UP) { dlog("custom_install: user exited (+vol)"); return 0; }
-        /* ACT_NONE (timeout) or -vol: keep waiting, but re-show the screen
-         * so it never blanks out. */
-        if (act == ACT_NONE || act == ACT_VOL_DOWN) {
-            action_frame(crc);
-            if (screen_show(1)) return 0;
-        }
+    static struct image payload;
+    const char *reason = open_packaged_recovery(preview);
+    if (reason) return stop(reason);
+    reason = open_main_image(&payload, rootfs);
+    if (reason) {
+        close(recovery.fd);
+        return stop(reason);
     }
-
-    /* Play: install. Switch to the Installing screen IMMEDIATELY. The images
-     * were just validated above; a second full read only adds memory pressure
-     * on this tight device, so flash straight away. */
-    /* If a backup already exists on the card, ask the user whether to replace
-     * it or skip the backup and flash directly. No backup -> just back up. */
-    int do_backup = 1;
-    if (have_backup && !preview) {
-        backup_frame();
-        screen_show(1);
-        dlog("custom_install: backup exists, asking user");
-        for (;;) {
-            enum action act = wait_action();
-            if (act == ACT_PLAY)      { do_backup = 1; dlog("custom_install: user chose REPLACE backup"); break; }
-            if (act == ACT_VOL_DOWN)  { do_backup = 0; dlog("custom_install: user chose SKIP backup"); break; }
-            if (act == ACT_VOL_UP)    { dlog("custom_install: user exited at backup prompt"); return 0; }
-            /* ACT_NONE (timeout): re-show so it never blanks, keep waiting. */
-            backup_frame();
-            if (screen_show(1)) return 0;
-        }
-    }
-
-    if (do_backup)
-        frame("Installing", "Backing up", "recovery, then", "flashing MainOS", "Do not power off");
-    else
-        frame("Installing", "Skipping", "backup, flashing", "MainOS", "Do not power off");
-    screen_show(1);
-    dlog("custom_install: confirmed, proceeding to %s", do_backup ? "backup+flash" : "flash (backup skipped)");
-    if (!screen_show(1)) {
-        if (do_backup) {
-            /* Save the stock recovery partition to the card first, so it can be
-             * restored later. */
-            dlog("custom_install: backup_partition start -> %s", backup);
-            reason = backup_partition("rootfs2", backup);
-            if (reason) { dlog("custom_install: backup failed: %s", reason); return stop(reason); }
-            dlog("custom_install: backup done");
-        } else {
-            dlog("custom_install: backup skipped by user, flashing directly");
-        }
-        /* Install the custom recovery, then point the next boot at recovery.
-         * The recovery itself writes MainOS offline after the reboot. */
-        dlog("custom_install: flash_and_boot start");
-        reason = flash_and_boot(recpath, "rootfs2", FLAG_RECOVERY);
-        if (reason) { dlog("custom_install: flash failed: %s", reason); return stop(reason); }
-        /* Record WHICH image the user selected, as a card-relative path, so the
-         * recovery flashes this exact file and not a hardcoded rootfs.squashfs.
-         * The absolute path differs between MainOS and recovery; the card is
-         * the only shared filesystem, so the path must be card-relative. */
-        if (write_selection(rootfs))
-            dlog("custom_install: WARNING could not write selection file");
-        dlog("custom_install: flash done, rebooting");
-        sync();
-        frame("Rebooting", "Booting custom recovery", "It will flash MainOS", "from the SD card", "Keep card inserted");
-        screen_show(1);
-        sleep(2);
-        system("reboot -f");
-    }
-    return 0;
+    reason = preview ? image_check_header(&payload) : image_check_boot(&payload, 0);
+    int rc = reason ? stop(reason) : confirm_install(rootfs, &payload, &recovery, preview);
+    close(payload.fd);
+    close(recovery.fd);
+    return rc;
 }
 
 /* The player chooses among all candidate files. Do not silently leave a
@@ -665,10 +471,16 @@ int main(int argc, char **argv) {
     set_step("app-start");
     if (argc == 3 && !strcmp(argv[1], "--check")) {
         if (!is_zip(argv[2])) {
-            char digest[21];
-            const char *why = inspect_image(argv[2], MAIN_MAX, digest);
+            struct image img;
+            char sha[65];
+            const char *why = open_main_image(&img, argv[2]);
+            if (!why) {
+                why = image_check_boot(&img, 0);
+                close(img.fd);
+            }
             if (why) { fprintf(stderr, "%s\n", why); return 1; }
-            printf("SquashFS header OK, CRC32 %s\n", digest);
+            sha_text(img.sha, sha);
+            printf("SquashFS boot files OK, SHA256 %s\n", sha);
             return 0;
         }
         const char *reason = verify_ota(argv[2], &target);
@@ -680,19 +492,12 @@ int main(int argc, char **argv) {
     if (argc != 1 && !preview) return 1;
     if (!current_version(&now)) return stop("Not DISC main OS");
 
-    /* First ask what the user wants to do: install a custom OS, restore the
-     * stock recovery from the backup, or exit. This runs before any image is
-     * scanned or selected, so there is always an exit and a restore option. */
     if (!preview) {
-        int restore = 0;
-        int r = ask_first(&restore);
-        if (r == 1) return 0;              /* user exited (+vol) */
-        if (r == -1) return 1;             /* screen died */
-        if (restore) {
-            char backup[128];
-            snprintf(backup, sizeof backup, CARD "/recovery-backup.mtd");
-            return restore_and_reboot(backup);
-        }
+        decision_frame();
+        enum action act;
+        do act = wait_action(); while (act == ACT_NONE);
+        if (act == ACT_VOL_DOWN) return recovery_menu();
+        if (act != ACT_PLAY) return 0;
     }
 
     /* Resolve the input image. First scan the app folder (cwd) and the SD-card
@@ -727,10 +532,11 @@ int main(int argc, char **argv) {
         return stop("No rootfs or update.zip");
     }
     if (is_rootfs) {
-        frame("SD rootfs", "Reading image", "Calculating CRC32", "Keep card inserted", "");
+        frame("SD rootfs", "Checking image", "Calculating SHA256", "Keep card inserted", "");
         if (!preview && screen_show(1)) return 1;
         return custom_install(src, preview);
     }
+    if (now.recovery < 0) return stop("Unknown recovery version");
     frame("Firmware", "Checking signatures", "and image hashes", "Keep card inserted", "Nothing is written");
     if (!preview && screen_show(1)) return 1;
     const char *reason = verify_ota(src, &target);
@@ -751,7 +557,7 @@ int main(int argc, char **argv) {
     snprintf(dest, sizeof dest, CARD "/" PRODUCT "_update_v%d.zip", target.main_os);
     if (rename(src, dest)) return stop("Cannot move ZIP");
     sync();
-    frame("ZIP staged", "Settings - System Settings", "System Update", "Local Update", "Play: return");
+    frame("ZIP staged", "Open System Settings", "System Update", "Local Update", "Play: return");
     wait_action();
     return 0;
 }
