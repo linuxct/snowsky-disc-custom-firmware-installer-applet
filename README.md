@@ -1,4 +1,7 @@
-# Disc Custom Firmware Installer
+<p align="center">
+  <img src="icon.png" alt="Disc Custom Firmware Installer icon" width="128" height="128">
+</p>
+<h1 align="center">Disc Custom Firmware Installer</h1>
 
 Install a custom MainOS on the SNOWSKY DISC from an SD card.
 
