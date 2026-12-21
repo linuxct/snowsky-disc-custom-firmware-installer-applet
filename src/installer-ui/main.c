@@ -26,7 +26,7 @@ static void add_action(struct home *menu, enum choice action, const char *label,
 
 static struct home home_page(int authenticated, int backup) {
     struct home menu = {.page = {.title = "CFW Installer", .live_status = 1,
-        .message = authenticated ? "SDCR verified" : "SDCR not verified"}};
+        .message = authenticated ? "SDCR verified" : "SDCR unverified or outdated"}};
     add_action(&menu, FIRMWARE, "Install firmware", INSTALL_ICON);
     add_action(&menu, SDCR_ONLY, "Install SDCR", SPL_ICON);
     if (authenticated) add_action(&menu, REBOOT_SDCR, "Reboot to recovery", REBOOT_ICON);
