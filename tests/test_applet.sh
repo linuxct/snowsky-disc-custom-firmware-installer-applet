@@ -6,6 +6,9 @@ tmp=$(mktemp -d "$out/applet.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir -p "$tmp"/{root/{etc/product_version,lib,usr/lib,dev,sys,proc,tmp},dev,sys/class/gpio,work/sdcard}
 unzip -q "$zip" -d "$tmp/work/sdcard"
+# Use the loader and libc from the exact image in the installer ZIP.
+unsquashfs -no-progress -strict-errors -f -d "$tmp/root" \
+    "$tmp/work/sdcard/$app/recovery-rootfs.squashfs" lib >/dev/null
 cp "$build/sample.squashfs" "$tmp/work/sdcard/MainOS.squashfs"
 cp "$build/sample.squashfs" "$tmp/work/sdcard/$app/MainOS.squashfs"
 printf 'PRODUCT=SNOWSKY_DISC\nMAIN_OS_VER=273\nRECOVERY_OS_VER=18\nOS_TYPE=MAIN_OS\n' > "$tmp/root/etc/product_version/version.in"
@@ -18,7 +21,7 @@ for pin in 45 46 47; do
 done
 truncate -s 1555200 "$tmp/dev/fb0"
 run=(timeout 30 bwrap --die-with-parent --unshare-all --clearenv --ro-bind "$tmp/root" /
-     --ro-bind "$build/runtime/lib" /lib --ro-bind "$libs" /usr/lib
+     --ro-bind "$libs" /usr/lib
      --bind "$tmp/dev" /dev --bind "$tmp/sys" /sys --bind "$tmp/work" /tmp --chdir /tmp
      --ro-bind "$(command -v qemu-mipsel-static)" /tmp/qemu --ro-bind "$out/test_applet" /tmp/test_applet
      --ro-bind "$build/test_fb.so" /tmp/test_fb.so /tmp/qemu -cpu P5600)

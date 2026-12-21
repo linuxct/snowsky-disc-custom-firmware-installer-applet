@@ -2,6 +2,9 @@
 # recovery/ and the SDK inputs below belong to the selected SDCR revision.
 APP_UI := $(APPLET)/src/installer-ui
 APP_RULES := $(lastword $(MAKEFILE_LIST))
+# A published image is an input. Only the fallback depends on SDCR's
+# Recovery target, which owns OTA extraction and the embedded SPL patch.
+APP_RECOVERY := $(or $(SDCR_IMAGE),$(RECOVERY))
 CARD_APP := $(OUT)/card/$(NAME)
 ZIP := $(OUT)/$(NAME).zip
 LIB := $(APPLET)/.build/usr/lib
@@ -14,13 +17,13 @@ APP_INPUTS := $(addprefix $(APPLET)/,$(APP_SOURCES)) $(APP_UI)/main.c $(APP_UI)/
               $(APP_UI)/fonts.S recovery/platform.c $(INSPECT)
 APP_DEPS := $(APP_INPUTS) $(wildcard $(APPLET)/src/*.h) $(APP_UI)/panel.h $(APP_RULES) \
             $(APPLET)/scripts/sdcr.mk $(APPLET)/Makefile $(OUT)/recovery-id.h $(R)/evdev.o $(RLIBS) \
-            $(RHEAD) recovery/view.c
+            $(wildcard recovery/*.h) recovery/recovery.mk recovery/view.c
 
 $(OUT) $(CARD_APP):
 	mkdir -p $@
 
 # Generate both identity fields from the actual file destined for the ZIP.
-$(CARD_APP)/recovery-rootfs.squashfs: $(RECOVERY) | $(CARD_APP)
+$(CARD_APP)/recovery-rootfs.squashfs: $(APP_RECOVERY) | $(CARD_APP)
 	cp $< $@
 
 $(OUT)/recovery-id.h: $(CARD_APP)/recovery-rootfs.squashfs
@@ -43,7 +46,7 @@ $(ZIP): $(CARD_APP)/$(NAME) $(CARD_APP)/recovery-rootfs.squashfs $(APPLET)/asset
 .PHONY: package-applet check-applet
 package-applet: $(ZIP)
 	unzip -tq $(ZIP)
-	set -o pipefail; unzip -p $(ZIP) $(NAME)/recovery-rootfs.squashfs | cmp - $(RECOVERY)
+	set -o pipefail; unzip -p $(ZIP) $(NAME)/recovery-rootfs.squashfs | cmp - $(APP_RECOVERY)
 	readelf -h $(CARD_APP)/$(NAME) | grep -F 'nan2008, o32, mips32r2'
 	readelf -l $(CARD_APP)/$(NAME) | grep -F '/lib/ld-linux-mipsn8.so.1'
 	cd $(OUT) && sha256sum $(NAME).zip | tee $(NAME).zip.sha256
@@ -61,8 +64,16 @@ $(OUT)/test_applet: $(TESTS)/test_applet.c $(APP_DEPS)
 		-Wl,--wrap=prepare_install,--wrap=reinstall_recovery,--wrap=restore_recovery,--wrap=reboot \
 		$(APP_LINK) -o $@
 
+# Smoke-test Recovery only when we built it ourselves. SDCR's standalone
+# release, SPL, USB and hardware-model suites belong to the upstream CI.
+ifeq ($(SDCR_IMAGE),)
+check-applet: recovery-ui-test
+endif
 check-applet: package-applet $(OUT)/test_nand $(OUT)/test_handoff_writer $(OUT)/test_handoff_reader \
-              $(R)/sample.squashfs $(R)/sample-recovery.squashfs $(OUT)/test_applet $(R)/test_fb.so recovery-ui-test
+              $(R)/sample.squashfs $(R)/sample-recovery.squashfs $(OUT)/test_applet $(R)/test_fb.so
 	$(OUT)/test_nand
 	bash $(TESTS)/test_handoff.sh $(OUT)/test_handoff_writer $(OUT)/test_handoff_reader $(R)
 	bash $(TESTS)/test_applet.sh $(ZIP) $(R) $(LIB) $(NAME)
+ifeq ($(SDCR_RELEASE),1)
+	$(OTA_PYTHON) release.py "$(STOCK)"
+endif

@@ -91,7 +91,7 @@ MainOS needs executable `/linuxrc` and `/sbin/init` and readable `/etc/inittab`.
 
 The bundled recovery uses firmware 2.73. With no pending install it starts FiiO’s updater. `discfw-flasher install` and `restore-stock` require unmodified stock recovery v18.
 
-Install the Ingenic MIPS toolchain, host C and OpenSSL development packages, `squashfs-tools`, `gh`, `zip` and Python with PyCryptodome. Place `snowsky-disc-sdk` and `ota-automation` beside this repository.
+Install the Ingenic MIPS toolchain, host C and OpenSSL development packages, `squashfs-tools`, `zip`, `unzip`, `curl` and Python 3.11+ with PyCryptodome. Place `snowsky-disc-sdk` beside this repository for the minimal installer. Pinned device libraries are fetched automatically.
 
 ```sh
 make test
@@ -100,9 +100,9 @@ make
 
 The minimal installer ZIP is `.build/disc-custom-firmware-installer.zip`.
 
-For the SDCR build, also install CMake, fakeroot and Python 3.11+ with FontTools. `make sdcr` builds `.build/sdcr/disc-custom-firmware-installer.zip` from the reviewed SDCR source and latest stable OTA. `make sdcr-test` also runs the handoff and display tests (requires Bubblewrap and `qemu-mipsel-static`).
+For the SDCR build, also install CMake, fakeroot and FontTools. `make sdcr` builds `.build/sdcr/disc-custom-firmware-installer.zip` from the reviewed SDCR source and latest stable OTA. `make sdcr-test` also runs the handoff and display tests (requires Bubblewrap and `qemu-mipsel-static`).
 
-For a release, `python3 scripts/release_sdcr_installer.py` uses the latest stable SDCR assets and tests the exact packaged image. If no stable release exists, it builds the current SDCR `main` commit with the latest stable OTA. A failed download or verification stops the build. The ZIP, checksum and `sdcr-build-info.txt` go in `.build/sdcr-release/`. This requires authenticated `gh`, the test dependencies above, PyUSB and Unicorn.
+For a release, run `python3 scripts/release_sdcr_installer.py` with authenticated `gh` and the test dependencies above. It uses the latest stable SDCR without fetching another OTA. Only if no stable release exists does it build SDCR from `main` and the latest stable OTA. A failed download or verification stops the build. The ZIP, checksum and `sdcr-build-info.txt` go in `.build/sdcr-release/`.
 
 Optional: `bash scripts/build-dropbear-rootfs.sh stock-2.73.squashfs custom.squashfs` adds the DiscSSH startup hook to a stock MainOS image.
 

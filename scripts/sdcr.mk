@@ -13,17 +13,9 @@ $(SDCR)/.source: | .build
 	git -C "$$repo" archive $(SDCR_REV) | tar xf - -C $(@D); \
 	git -C "$$repo" show -s --format=%ct $(SDCR_REV) > $@
 
-# A published image is an input, never a Make target to regenerate.
-# Both the package comparison and upstream QEMU tests use these exact bytes.
-ifneq ($(SDCR_IMAGE),)
-SDCR_ARGS := RECOVERY=$(SDCR_IMAGE) --old-file=$(SDCR_IMAGE)
-else ifeq ($(SDCR_RELEASE),1)
-SDCR_ARGS := release
-endif
-
 .PHONY: sdcr sdcr-test
 sdcr sdcr-test: $(SDCR)/.source $(INSTALLER_INPUTS)
 	+SOURCE_DATE_EPOCH=$$(< $<) $(MAKE) -C $(SDCR) -f Makefile -f $(abspath scripts/package-applet.mk) \
 		CROSS=$(patsubst %gcc,%,$(abspath $(shell command -v $(CC)))) HOSTCC=$(HOSTCC) \
 		APPLET=$(CURDIR) OUT=$(abspath $(OUT)) NAME=$(NAME) APP_SOURCES='$(INSTALLER)' \
-		$(SDCR_ARGS) $(if $(filter sdcr-test,$@),check-applet,package-applet)
+		$(if $(filter sdcr-test,$@),check-applet,package-applet)

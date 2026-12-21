@@ -38,7 +38,7 @@ jobs:
             build-essential cmake fakeroot openssl qemu-user-static bubblewrap apparmor-profiles
           sudo apparmor_parser --replace /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
           python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install pycryptodome==3.23.0 fonttools==4.69.1 pyusb==1.3.1 unicorn==2.1.4
+          "$RUNNER_TEMP/venv/bin/pip" install pycryptodome==3.23.0 fonttools==4.69.1
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
 
       - name: Install Ingenic MIPS toolchain
@@ -49,52 +49,21 @@ jobs:
           tar xzf mips-gcc720-glibc229.tar.gz
           echo "$PWD/mips-gcc720-glibc229/bin" >> "$GITHUB_PATH"
 
-      - name: Clone dependencies (SDK + device libs source)
-        run: |
-          # The SDK (display.c, headers) lives beside this repo.
-          git clone --depth 1 https://github.com/linuxct/snowsky-disc-sdk.git ../snowsky-disc-sdk
-          # The device libs (.build/usr/lib) are archived from the public
-          # firmware-archive repo at a pinned revision, same as local builds.
-          git clone --filter=blob:none https://github.com/linuxct/snowsky-disc-firmware-archive.git ../ota-automation
-          git -C ../ota-automation fetch --depth 1 origin 1eda2e180b2697ed3a9184ac67c79c9ded631c1f
+      - name: Run installer safety tests
+        run: make test
 
-      - name: Extract device libraries
-        run: |
-          # Extract the pinned device libs into .build so `make` skips its own
-          # git-archive step (the repo is already fetched above).
-          mkdir -p .build
-          git -C ../ota-automation archive 1eda2e180b2697ed3a9184ac67c79c9ded631c1f -- \
-            usr/lib/libcrypto.so.1.1 usr/lib/libdisc_hw.so.1 \
-            usr/lib/libminizip.so.2.5 usr/lib/libminizip.so.2.9.1 \
-            usr/lib/libtinyalsa.so.1 usr/lib/libtinyalsa.so.1.1.1 \
-            usr/lib/libssl.so.1.1 usr/lib/libz.so.1 usr/lib/libz.so.1.2.11 \
-            | tar xf - -C .build
-          touch .build/libs
-          ls .build/usr/lib
-
-      - name: Fetch stock recovery from the supported official OTA
-        id: recovery
+      - name: Package the latest stable SDCR or build it if none is published
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          out="$PWD/.build"
-          mkdir -p "$out"
-          bash scripts/fetch-stock-recovery.sh "$out" > "$out/recovery.env"
-          mapfile -t kv < "$out/recovery.env"
-          for line in "${kv[@]}"; do
-            case "$line" in
-              RECOVERY_VERSION=*) echo "recovery_version=${line#RECOVERY_VERSION=}" >> "$GITHUB_OUTPUT" ;;
-              RECOVERY_SHA256=*)  echo "recovery_sha256=${line#RECOVERY_SHA256=}"  >> "$GITHUB_OUTPUT" ;;
-            esac
-          done
-          # Record the firmware-archive release tag the recovery came from.
-          echo "firmware_tag=2.73" >> "$GITHUB_OUTPUT"
+          python3 scripts/release_sdcr_installer.py
+          cd .build/sdcr-release
+          sha256sum -c disc-custom-firmware-installer-sdcr.zip.sha256
+          cat sdcr-build-info.txt
 
-      - name: Run host safety tests
-        run: make test
-
-      - name: Build and verify the installer app + zip
+      - name: Build the minimal installer with the original SDK
         run: |
+          git clone --depth 1 https://github.com/linuxct/snowsky-disc-sdk.git ../snowsky-disc-sdk
           make -j"$(nproc)"
           cd .build
           unzip -t disc-custom-firmware-installer.zip
@@ -107,25 +76,6 @@ jobs:
           readelf -h "$RUNNER_TEMP/app" | grep -F 'nan2008, o32, mips32r2'
           readelf -l "$RUNNER_TEMP/app" | grep -F '/lib/ld-linux-mipsn8.so.1'
           sha256sum disc-custom-firmware-installer.zip > disc-custom-firmware-installer.zip.sha256
-
-      - name: Record build metadata
-        working-directory: .build
-        run: |
-          {
-            echo "RECOVERY_VERSION=${{ steps.recovery.outputs.recovery_version }}"
-            echo "RECOVERY_SHA256=${{ steps.recovery.outputs.recovery_sha256 }}"
-            echo "FIRMWARE_TAG=${{ steps.recovery.outputs.firmware_tag }}"
-          } > build-info.txt
-          cat build-info.txt
-
-      - name: Package the latest stable SDCR or build it if none is published
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          python3 scripts/release_sdcr_installer.py
-          cd .build/sdcr-release
-          sha256sum -c disc-custom-firmware-installer-sdcr.zip.sha256
-          cat sdcr-build-info.txt
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

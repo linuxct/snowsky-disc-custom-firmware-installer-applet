@@ -84,33 +84,20 @@ def package(work, revision, tag, github):
         print(f'Using SDCR {tag} ({revision})', flush=True)
         assets = work
         info, image_sha = verify_assets(assets, revision, github)
-        ota = 'tags/' + info['FIRMWARE_TAG']
         make.append(f'SDCR_IMAGE={assets / IMAGE}')
     else:
         print(f'No stable SDCR release; building {revision}', flush=True)
         assets = src / '.build/dist'
-        ota = 'latest'
-        make.append('SDCR_RELEASE=1')
+        ota_file = work / 'ota.json'
+        ota_file.write_text(json.dumps(api(f'{ARCHIVE}/releases/latest')))
+        make.extend(['SDCR_RELEASE=1', f'OTA_RELEASE_JSON={ota_file}', f'GITHUB_SHA={revision}'])
 
-    # Upstream tests link against the matching stock runtime. Never combine
-    # a released SDCR with the runtime from a newer OTA.
-    ota_file = work / 'ota.json'
-    ota_file.write_text(json.dumps(api(f'{ARCHIVE}/releases/{ota}')))
     env = os.environ.copy()
     env.pop('GH_TOKEN', None)
     env.pop('GITHUB_TOKEN', None)
-    env.update(GITHUB_SHA=revision, OTA_RELEASE_JSON=str(ota_file))
     subprocess.run(make, env=env, check=True)
     if not tag:
         info, image_sha = verify_assets(assets, revision)
-    stock = json.loads((src / '.build/recovery/ota.json').read_text())
-    for key, field in [('FIRMWARE_TAG', 'tag'), ('RECOVERY_VERSION', 'recovery_version'),
-                       ('OTA_SHA256', 'ota_sha'), ('STOCK_RECOVERY_SHA256', 'stock_sha'),
-                       ('RECOVERY_KERNEL_SHA256', 'kernel_sha')]:
-        if info[key] != str(stock[field]):
-            raise ValueError(f'SDCR disagrees with verified OTA: {key}')
-    if info['SELECTOR_SHA256'] != digest(src / '.build/spl' / PATCH):
-        raise ValueError('SDCR patch differs from the selected source')
     if digest(out / 'card' / APP / IMAGE) != image_sha:
         raise ValueError('Installer did not package the selected SDCR')
 

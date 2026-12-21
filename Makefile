@@ -27,13 +27,13 @@ HOSTCC ?= cc
 HOSTFLAGS := -std=gnu11 -D_FILE_OFFSET_BITS=64 -Os -Wall -Wextra -Werror
 
 .PHONY: all clean test
-all: .build/$(NAME).zip
+all: .build/$(NAME).zip .build/build-info.txt
 
 .build $(APP):
 	mkdir -p $@
 
-.build/libs: Makefile | .build
-	set -o pipefail; git -C ../ota-automation archive $(REV) -- usr/lib/{libcrypto.so.1.1,libdisc_hw.so.1,libminizip.so.2.5,libminizip.so.2.9.1,libtinyalsa.so.1,libtinyalsa.so.1.1.1,libssl.so.1.1,libz.so.1,libz.so.1.2.11} | tar xf - -C .build
+.build/libs: Makefile scripts/archive.sh | .build
+	bash scripts/archive.sh $(REV) usr/lib/{libcrypto.so.1.1,libdisc_hw.so.1,libminizip.so.2.5,libminizip.so.2.9.1,libtinyalsa.so.1,libtinyalsa.so.1.1.1,libssl.so.1.1,libz.so.1,libz.so.1.2.11}
 	touch $@
 
 .build/mz.h: HASH := 38eb5852b507c7b12c2aaba18e9550295d35c04126e06ea945ca5a0234305a80
@@ -55,8 +55,8 @@ $(APP)/$(NAME): src/app.c $(INSTALLER_INPUTS) $(SHARED) $(HEADERS) .build/recove
 recovery/recovery-ui: recovery/recovery-ui.c $(SHARED) $(HEADERS) .build/libs Makefile
 	$(CC) $(CFLAGS) -s -o $@ recovery/recovery-ui.c $(SHARED) $(LDLIBS)
 
-.build/stock-recovery.squashfs: | .build
-	bash scripts/fetch-stock-recovery.sh .build
+.build/stock-recovery.squashfs .build/build-info.txt &: scripts/stock_recovery.py scripts/archive.sh src/session.h | .build
+	python3 scripts/stock_recovery.py
 
 recovery/$(RECOVERY): .build/stock-recovery.squashfs recovery/recovery-ui recovery/S98FIIO_recovery scripts/build-recovery.sh src/session.h
 	bash scripts/build-recovery.sh $< $@
