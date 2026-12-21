@@ -854,6 +854,14 @@ static void test_return_boundary(const char *path, const struct image *payload) 
     assert(!rename(replacement, path));
 }
 
+#ifdef SDCR_BUILD
+static void factory_flag(void) {
+    memset(ota.data[0], 0xff, B);
+    memset(ota.data[0], ' ', 256);
+    memcpy(ota.data[0], "ota:backup", 10);
+}
+#endif
+
 static void test_recovery_only(const struct image *payload) {
     reset();
     memcpy(ota.data[0], "ota:kernel ", 11);
@@ -872,10 +880,18 @@ static void test_recovery_only(const struct image *payload) {
     /* With stock installed, preserve it, and keep it through further
      * reinstalls, including one where verification fails. */
     reset();
+#ifdef SDCR_BUILD
+    factory_flag();
+#endif
     memcpy(root.data[0], input, B);
     memcpy(root.data[1], input + B, B);
     memcpy(root.data[2], input + 2 * B, 17);
     assert(!reinstall_recovery(payload) && !check_stock(BACKUP));
+#ifdef SDCR_BUILD
+    assert(!ota.writable && !memcmp(ota.data[0], "ota:backup ", 11));
+    assert(!restore_recovery() && !ota.erases[0] && !ota.programs[0]);
+    assert(!memcmp(ota.data[0], "ota:backup ", 11));
+#endif
     root.data[0][0] ^= 1;
     fault = LOGICAL_DAMAGE;
     assert(reinstall_recovery(payload) && !check_stock(BACKUP));
@@ -978,6 +994,7 @@ static void test_sdcr_boot(const struct image *payload) {
     for (unsigned i = 0; i < 3; ++i) assert(!image_read_block(payload, i, root.data[i + 1]));
     char sha[65];
     sha_text(payload->sha, sha);
+    assert(installer_log()); /* The applet opens its log before the card is removed. */
     assert(!rename(CARD, "removed"));
     cmdline = "root=/dev/mtdblock_bbt_ro4";
     assert(check_sdcr(payload->size, sha) && boot_sdcr(payload->size, sha));
@@ -1029,6 +1046,7 @@ static void test_sdcr_guards(const char *path, const struct image *payload) {
     for (unsigned i = 0; i < 3; ++i) assert(!image_read_block(payload, i, root.data[i]));
     struct request req;
     assert(!make_request(&req, path, payload));
+    factory_flag();
     const enum install_state states[] = {READY, CHECKING, RUNNING, INVALID_REQUEST, NO_REQUEST};
     for (unsigned i = 0; i < sizeof states / sizeof *states; ++i) {
         if (states[i] == NO_REQUEST) memcpy(ota.data[0], "ota:kernel2", 11);
@@ -1045,8 +1063,16 @@ static void test_sdcr_guards(const char *path, const struct image *payload) {
         assert(!root.logical_reads && !root.erases[0] && !ota.erases[0]);
         assert(!clear_request());
     }
-    memcpy(ota.data[0], "ota:kernelX", 11);
-    assert(boot_sdcr(payload->size, sha) && !ota.erases[0]);
+    const char *invalid[] = {"ota:kernelX", "ota:backup2", "ota:kernel2-extra", "", "ota:backup"};
+    for (unsigned i = 0; i < sizeof invalid / sizeof *invalid; ++i) {
+        memset(ota.data[0], ' ', 256);
+        memcpy(ota.data[0], invalid[i], strlen(invalid[i]));
+        if (!strcmp(invalid[i], "ota:backup")) ota.data[0][255] = 0;
+        assert(check_sdcr(payload->size, sha) && boot_sdcr(payload->size, sha));
+        assert(reinstall_recovery(payload) && prepare_install(path, payload, payload));
+        assert(restore_recovery() && install_state() == NO_REQUEST);
+        assert(!root.logical_reads && !root.erases[0] && !ota.erases[0]);
+    }
 }
 #endif
 

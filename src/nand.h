@@ -12,7 +12,7 @@ const char *nand_preflight_main(uint64_t size);
 /* The caller owns the optional diagnostic stream through nand_close. */
 const char *nand_open(struct nand **out, enum partition part, FILE *log);
 #ifdef SDCR_BUILD
-const char *nand_open_readonly(struct nand **out, enum partition part);
+const char *nand_open_readonly(struct nand **out, enum partition part, FILE *log);
 const char *nand_require_main(struct nand *ota);
 #endif
 void nand_close(struct nand *n);

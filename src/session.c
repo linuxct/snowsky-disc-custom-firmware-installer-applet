@@ -345,9 +345,10 @@ static const char *installed_sdcr(uint64_t size, const char *sha, int boot) {
     const char *err = device_lock(0);
     if (err) return err;
     struct nand *ota = NULL, *target = NULL;
-    err = boot ? nand_open(&ota, PART_OTA, NULL) : nand_open_readonly(&ota, PART_OTA);
+    FILE *log = installer_log();
+    err = boot ? nand_open(&ota, PART_OTA, log) : nand_open_readonly(&ota, PART_OTA, log);
     if (!err) err = require_idle(ota);
-    if (!err) err = nand_open_readonly(&target, PART_RECOVERY);
+    if (!err) err = nand_open_readonly(&target, PART_RECOVERY, log);
     unsigned char digest[SHA_LEN];
     if (!err) err = nand_backup_digest(target, size, digest);
     if (!err) {
@@ -403,7 +404,7 @@ const char *reinstall_recovery(const struct image *recovery) {
     struct nand *ota = NULL;
     err = check_power();
 #ifdef SDCR_BUILD
-    if (!err) err = nand_open_readonly(&ota, PART_OTA);
+    if (!err) err = nand_open_readonly(&ota, PART_OTA, installer_log());
 #endif
     if (!err) err = replace_recovery(recovery, ota, 0);
     nand_close(ota);
@@ -445,7 +446,7 @@ const char *restore_recovery(void) {
     err = open_stock(&img, BACKUP);
     if (!err) {
 #ifdef SDCR_BUILD
-        err = nand_open_readonly(&ota, PART_OTA);
+        err = nand_open_readonly(&ota, PART_OTA, installer_log());
 #else
         err = nand_open(&ota, PART_OTA, installer_log());
 #endif

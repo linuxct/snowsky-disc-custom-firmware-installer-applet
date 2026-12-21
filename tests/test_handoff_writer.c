@@ -31,9 +31,9 @@ int main(int argc, char **argv) {
     assert(!link(CARD "/" APP_FOLDER "/" NAME, NAME));
 
     reset();
-    memset(ota.data[0], 0xff, B);
-    memset(ota.data[0], ' ', 256);
-    memcpy(ota.data[0], "ota:kernel", 10);
+    int plain = !strcmp(argv[2], "plain");
+    factory_flag();
+    if (!plain && strcmp(argv[2], "root")) memcpy(ota.data[0], "ota:kernel", 10);
     assert(install_state() == NO_REQUEST);
 
     /* Pin the simulated stock Recovery so replacement must save it. */
@@ -44,12 +44,13 @@ int main(int argc, char **argv) {
     assert(!hash_block(root.data, STOCK_SIZE, sha));
     sha_text(sha, expected);
 
-    int plain = !strcmp(argv[2], "plain");
     if (plain) {
         char hex[65];
         sha_text(recovery.sha, hex);
         assert(!reinstall_recovery(&recovery));
         assert(!ota.erases[0] && install_state() == NO_REQUEST);
+        assert(!check_sdcr(recovery.size, hex));
+        assert(!ota.writable && !ota.programs[0] && !memcmp(ota.data[0], "ota:backup ", 11));
         assert(!boot_sdcr(recovery.size, hex));
     } else {
         const char *path = !strcmp(argv[2], "root") ? CARD "/" NAME : "./" NAME;

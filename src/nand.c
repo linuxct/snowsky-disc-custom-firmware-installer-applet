@@ -13,6 +13,9 @@
 #include <unistd.h>
 #include "image.h"
 #include "nand.h"
+#ifdef SDCR_BUILD
+#include "boot-flag.h"
+#endif
 
 #define PAGE_BYTES 2048u
 #define MIB (1024u * 1024u)
@@ -173,8 +176,8 @@ const char *nand_open(struct nand **out, enum partition part, FILE *log) {
 }
 
 #ifdef SDCR_BUILD
-const char *nand_open_readonly(struct nand **out, enum partition part) {
-    return open_target(out, part, NAND_READ, NULL);
+const char *nand_open_readonly(struct nand **out, enum partition part, FILE *log) {
+    return open_target(out, part, NAND_READ, log);
 }
 #endif
 
@@ -466,10 +469,8 @@ const char *nand_require_main(struct nand *ota) {
     if (ota->part != PART_OTA) return "Not an OTA flag partition";
     const char *err = scan_map(ota, 0);
     if (!err) err = checked_read(ota, ota->raw, 0, readback, PAGE_BYTES, "selector", NULL);
-    if (err) return err;
-    if (memcmp(readback, "ota:kernel", 10) || (readback[10] != ' ' && readback[10] != 0))
-        return "Not set to boot MainOS";
-    return scan_map(ota, 0);
+    if (!err) err = require_main_boot(readback, ota->log);
+    return err ? err : scan_map(ota, 0);
 }
 #endif
 

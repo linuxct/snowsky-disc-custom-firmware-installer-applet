@@ -1,6 +1,6 @@
 # Local builds use the reviewed UI. Release builds select one immutable
 # revision for the renderer, the handoff tests and Recovery itself.
-SDCR_REV := ea1c3538646e5e569eb824ec239805c805fd9549
+SDCR_REV := 3fe5a70a7981b5310cc9123114e88605772d488d
 SDCR := .build/sdcr-$(SDCR_REV)
 OUT := .build/sdcr
 
