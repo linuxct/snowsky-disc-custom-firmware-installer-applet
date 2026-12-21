@@ -23,7 +23,7 @@ endif
 
 .PHONY: sdcr sdcr-test
 sdcr sdcr-test: $(SDCR)/.source $(INSTALLER_INPUTS)
-	+SOURCE_DATE_EPOCH=$$(< $<) $(MAKE) -C $(SDCR) -f Makefile -f $(abspath sdcr/applet.mk) \
+	+SOURCE_DATE_EPOCH=$$(< $<) $(MAKE) -C $(SDCR) -f Makefile -f $(abspath scripts/package-applet.mk) \
 		CROSS=$(patsubst %gcc,%,$(abspath $(shell command -v $(CC)))) HOSTCC=$(HOSTCC) \
 		APPLET=$(CURDIR) OUT=$(abspath $(OUT)) NAME=$(NAME) APP_SOURCES='$(INSTALLER)' \
 		$(SDCR_ARGS) $(if $(filter sdcr-test,$@),check-applet,package-applet)

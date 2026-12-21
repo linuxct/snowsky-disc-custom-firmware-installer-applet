@@ -1,5 +1,7 @@
-# Loaded alongside the pinned Recovery Makefile. Use its OTA verification,
-# SquashFS builder, first-party SDK configuration and renderer unchanged.
+# Runs inside the SDCR checkout. APPLET points back to the MainOS installer;
+# recovery/ and the SDK inputs below belong to the selected SDCR revision.
+APP_UI := $(APPLET)/src/installer-ui
+APP_RULES := $(lastword $(MAKEFILE_LIST))
 CARD_APP := $(OUT)/card/$(NAME)
 ZIP := $(OUT)/$(NAME).zip
 LIB := $(APPLET)/.build/usr/lib
@@ -8,10 +10,10 @@ APP_CFLAGS := $(ABI) -DSDCR_BUILD -DHAVE_STDINT_H -I$(OUT) -I$(APPLET)/src -I$(A
               $(RFLAGS) $(UIFLAGS) $(LZOFLAGS)
 APP_LINK := $(R)/evdev.o $(RLIBS) -pthread -Wl,--gc-sections,-rpath-link,$(LIB) \
             -L$(LIB) -l:libminizip.so.2.5 -l:libcrypto.so.1.1 -lm -ldl
-APP_INPUTS := $(addprefix $(APPLET)/,$(APP_SOURCES) sdcr/main.c sdcr/panel.c sdcr/fonts.S) \
-              recovery/platform.c $(INSPECT)
-APP_DEPS := $(APP_INPUTS) $(wildcard $(APPLET)/src/*.h $(APPLET)/sdcr/*.h) $(APPLET)/sdcr/applet.mk \
-            $(APPLET)/sdcr/build.mk $(APPLET)/Makefile $(OUT)/recovery-id.h $(R)/evdev.o $(RLIBS) \
+APP_INPUTS := $(addprefix $(APPLET)/,$(APP_SOURCES)) $(APP_UI)/main.c $(APP_UI)/panel.c \
+              $(APP_UI)/fonts.S recovery/platform.c $(INSPECT)
+APP_DEPS := $(APP_INPUTS) $(wildcard $(APPLET)/src/*.h) $(APP_UI)/panel.h $(APP_RULES) \
+            $(APPLET)/scripts/sdcr.mk $(APPLET)/Makefile $(OUT)/recovery-id.h $(R)/evdev.o $(RLIBS) \
             $(RHEAD) recovery/view.c
 
 $(OUT) $(CARD_APP):
@@ -47,14 +49,14 @@ package-applet: $(ZIP)
 	cd $(OUT) && sha256sum $(NAME).zip | tee $(NAME).zip.sha256
 
 NAND_DEPS := $(TESTS)/test_nand.c $(addprefix $(APPLET)/src/,session.c nand.c device.c gpio.c squash.c) $(wildcard $(APPLET)/src/*.h)
-$(OUT)/test_nand $(OUT)/test_handoff_writer: $(OUT)/%: $(TESTS)/%.c $(NAND_DEPS) $(APPLET)/sdcr/applet.mk | $(OUT)
+$(OUT)/test_nand $(OUT)/test_handoff_writer: $(OUT)/%: $(TESTS)/%.c $(NAND_DEPS) $(APP_RULES) | $(OUT)
 	$(HOSTCC) $(RFLAGS) -DSDCR_BUILD $< $(APPLET)/src/gpio.c $(APPLET)/src/squash.c $(HOSTLINK) -o $@
 
-$(OUT)/test_handoff_reader: $(TESTS)/test_handoff_reader.c tests/test_actions.c recovery/actions.c $(R)/inputs $(INSPECT) $(APPLET)/sdcr/applet.mk | $(OUT)
+$(OUT)/test_handoff_reader: $(TESTS)/test_handoff_reader.c tests/test_actions.c recovery/actions.c $(R)/inputs $(INSPECT) $(APP_RULES) | $(OUT)
 	$(HOSTCC) -I. $(RFLAGS) $(LZOFLAGS) $< $(INSPECT) $(ENG)/squash.c $(HOSTLINK) -o $@
 
 $(OUT)/test_applet: $(TESTS)/test_applet.c $(APP_DEPS)
-	$(CC) $(APP_CFLAGS) -s $< $(filter-out $(APPLET)/sdcr/main.c,$(APP_INPUTS)) \
+	$(CC) $(APP_CFLAGS) -s $< $(filter-out $(APP_UI)/main.c,$(APP_INPUTS)) \
 		-Wl,--wrap=platform_poll,--wrap=image_check_boot,--wrap=check_sdcr,--wrap=boot_sdcr \
 		-Wl,--wrap=prepare_install,--wrap=reinstall_recovery,--wrap=restore_recovery,--wrap=reboot \
 		$(APP_LINK) -o $@

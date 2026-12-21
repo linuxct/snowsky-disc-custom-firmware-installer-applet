@@ -1,7 +1,7 @@
 /* Link the applet against the real LVGL, framebuffer, image validator and
  * card code. Substitute key edges and the privileged device boundary only. */
 #define main app_main
-#include "../sdcr/main.c"
+#include "../src/installer-ui/main.c"
 #undef main
 #include <assert.h>
 #include <lvgl/lvgl.h>

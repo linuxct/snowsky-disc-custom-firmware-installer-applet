@@ -89,7 +89,7 @@ $(APP)/%: assets/% | $(APP)
 	cd card && zip -q ../$@ $(NAME)/{app.json,$(NAME),$(RECOVERY),icon.png}
 
 # Keep the release ZIP independent until the SDCR handoff is hardware-tested.
-include sdcr/build.mk
+include scripts/sdcr.mk
 
 clean:
 	rm -rf .build

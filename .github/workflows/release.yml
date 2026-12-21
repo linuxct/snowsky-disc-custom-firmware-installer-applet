@@ -122,7 +122,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python3 sdcr/release.py
+          python3 scripts/release_sdcr_installer.py
           cd .build/sdcr-release
           sha256sum -c disc-custom-firmware-installer-sdcr.zip.sha256
           cat sdcr-build-info.txt
