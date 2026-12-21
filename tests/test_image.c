@@ -1,6 +1,6 @@
 /* Exercise the private path checks in an isolated fixture directory without
  * requiring chroot, a loop device, mount privileges or any NAND hardware. */
-#include "../squash.c"
+#include "../src/squash.c"
 #include <assert.h>
 #include <limits.h>
 

@@ -1,7 +1,6 @@
 # Build artifacts (reproducible via `make` / build scripts)
 .build/
 card/
-disc-custom-firmware-installer.zip
 
 # Generated binaries and images (rebuilt by the build scripts)
 recovery/recovery-ui

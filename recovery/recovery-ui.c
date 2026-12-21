@@ -13,10 +13,10 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include "../ui.h"
-#include "../device.h"
-#include "../gpio.h"
-#include "../session.h"
+#include "ui.h"
+#include "device.h"
+#include "gpio.h"
+#include "session.h"
 
 enum { STOCK_BOOT = 42 };
 

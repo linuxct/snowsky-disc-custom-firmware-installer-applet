@@ -3,11 +3,11 @@
 # decrypted stock 2.73 rootfs. This is the image you stage on the SD card as
 # rootfs.squashfs and install through the custom recovery.
 #
-# Usage: bash build-drop-dropbear-rootfs.sh <decrypted-stock-rootfs.squashfs> <out.squashfs>
+# Usage: bash scripts/build-dropbear-rootfs.sh <decrypted-stock-rootfs.squashfs> <out.squashfs>
 #   <decrypted-stock-rootfs.squashfs> = stock 2.73 MainOS rootfs (SquashFS 4.0)
 #   <out.squashfs>                    = output custom rootfs (plain, non-encrypted)
 set -euo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
 
 stock=${1:?usage: $0 <decrypted-stock-rootfs.squashfs> <out.squashfs>}
 out=${2:?usage: $0 <decrypted-stock-rootfs.squashfs> <out.squashfs>}

@@ -4,14 +4,14 @@ CARD_APP := $(OUT)/card/$(NAME)
 ZIP := $(OUT)/$(NAME).zip
 LIB := $(APPLET)/.build/usr/lib
 TESTS := $(APPLET)/tests
-APP_CFLAGS := $(ABI) -DSDCR_BUILD -DHAVE_STDINT_H -I$(OUT) -I$(APPLET) -I$(APPLET)/.build \
+APP_CFLAGS := $(ABI) -DSDCR_BUILD -DHAVE_STDINT_H -I$(OUT) -I$(APPLET)/src -I$(APPLET)/.build \
               $(RFLAGS) $(UIFLAGS) $(LZOFLAGS)
 APP_LINK := $(R)/evdev.o $(RLIBS) -pthread -Wl,--gc-sections,-rpath-link,$(LIB) \
             -L$(LIB) -l:libminizip.so.2.5 -l:libcrypto.so.1.1 -lm -ldl
 APP_INPUTS := $(addprefix $(APPLET)/,$(APP_SOURCES) sdcr/main.c sdcr/panel.c sdcr/fonts.S) \
               recovery/platform.c $(INSPECT)
-APP_DEPS := $(APP_INPUTS) $(wildcard $(APPLET)/*.h $(APPLET)/sdcr/*.h) $(APPLET)/sdcr/applet.mk \
-            $(APPLET)/sdcr.mk $(APPLET)/Makefile $(OUT)/recovery-id.h $(R)/evdev.o $(RLIBS) \
+APP_DEPS := $(APP_INPUTS) $(wildcard $(APPLET)/src/*.h $(APPLET)/sdcr/*.h) $(APPLET)/sdcr/applet.mk \
+            $(APPLET)/sdcr/build.mk $(APPLET)/Makefile $(OUT)/recovery-id.h $(R)/evdev.o $(RLIBS) \
             $(RHEAD) recovery/view.c
 
 $(OUT) $(CARD_APP):
@@ -29,8 +29,8 @@ $(OUT)/recovery-id.h: $(CARD_APP)/recovery-rootfs.squashfs
 $(CARD_APP)/$(NAME): $(APP_DEPS)
 	$(CC) $(APP_CFLAGS) -s $(APP_INPUTS) $(APP_LINK) -o $@
 
-$(ZIP): $(CARD_APP)/$(NAME) $(CARD_APP)/recovery-rootfs.squashfs $(APPLET)/app.json $(APPLET)/icon.png
-	cp $(APPLET)/{app.json,icon.png} $(CARD_APP)/
+$(ZIP): $(CARD_APP)/$(NAME) $(CARD_APP)/recovery-rootfs.squashfs $(APPLET)/assets/app.json $(APPLET)/assets/icon.png
+	cp $(APPLET)/assets/{app.json,icon.png} $(CARD_APP)/
 	mkdir -p $(CARD_APP)/licenses
 	cp $(R)/nunito/OFL.txt $(SDK)/freetype/FTL.TXT $(APPLET)/LICENSE $(LZO)/COPYING $(CARD_APP)/licenses/
 	cp $(SDK)/lvgl/LICENSE $(CARD_APP)/licenses/LVGL.txt
@@ -46,9 +46,9 @@ package-applet: $(ZIP)
 	readelf -l $(CARD_APP)/$(NAME) | grep -F '/lib/ld-linux-mipsn8.so.1'
 	cd $(OUT) && sha256sum $(NAME).zip | tee $(NAME).zip.sha256
 
-NAND_DEPS := $(TESTS)/test_nand.c $(addprefix $(APPLET)/,session.c nand.c device.c gpio.c squash.c) $(wildcard $(APPLET)/*.h)
+NAND_DEPS := $(TESTS)/test_nand.c $(addprefix $(APPLET)/src/,session.c nand.c device.c gpio.c squash.c) $(wildcard $(APPLET)/src/*.h)
 $(OUT)/test_nand $(OUT)/test_handoff_writer: $(OUT)/%: $(TESTS)/%.c $(NAND_DEPS) $(APPLET)/sdcr/applet.mk | $(OUT)
-	$(HOSTCC) $(RFLAGS) -DSDCR_BUILD $< $(APPLET)/gpio.c $(APPLET)/squash.c $(HOSTLINK) -o $@
+	$(HOSTCC) $(RFLAGS) -DSDCR_BUILD $< $(APPLET)/src/gpio.c $(APPLET)/src/squash.c $(HOSTLINK) -o $@
 
 $(OUT)/test_handoff_reader: $(TESTS)/test_handoff_reader.c tests/test_actions.c recovery/actions.c $(R)/inputs $(INSPECT) $(APPLET)/sdcr/applet.mk | $(OUT)
 	$(HOSTCC) -I. $(RFLAGS) $(LZOFLAGS) $< $(INSPECT) $(ENG)/squash.c $(HOSTLINK) -o $@

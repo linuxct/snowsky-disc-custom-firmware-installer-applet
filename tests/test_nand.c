@@ -15,8 +15,8 @@
 #include <sys/sysmacros.h>
 #include <sys/vfs.h>
 #include <unistd.h>
-#include "../image.h"
-#include "../nand.h"
+#include "../src/image.h"
+#include "../src/nand.h"
 
 /* Substitute only the device/file boundary. No path in the NAND implementation
  * reaches a host device, even when the tests run as root. */
@@ -36,7 +36,7 @@ static ssize_t sim_write(int, const void *, size_t);
 #define pread sim_pread
 #define pwrite sim_pwrite
 #define write sim_write
-#include "../nand.c"
+#include "../src/nand.c"
 #undef fopen
 #undef open
 #undef close
@@ -496,7 +496,7 @@ static void test_flag(void) {
  * Model the board's sysfs and kernel mounts, never open a host device. */
 #define CARD "card"
 #define STATE_DIR "data"
-#include "../session.h"
+#include "../src/session.h"
 
 static const char *battery = "78\n";
 static const char *cmdline = "init=/linuxrc root=/dev/mtdblock_bbt_ro2 ro\n";
@@ -536,7 +536,7 @@ static int board_ioctl(int fd, unsigned long op, uintptr_t arg) {
 #define statfs(path, st) ((st)->f_type = UBIFS_SUPER_MAGIC, 0)
 #define fopen board_file
 #define open board_open
-#include "../device.c"
+#include "../src/device.c"
 #undef ioctl
 #undef open
 #undef fopen
@@ -566,7 +566,7 @@ static const char *probe_installed(void) {
 
 #define image_check_written_main probe_installed
 #define renameat2 card_renameat2
-#include "../session.c"
+#include "../src/session.c"
 #undef renameat2
 #undef image_check_written_main
 

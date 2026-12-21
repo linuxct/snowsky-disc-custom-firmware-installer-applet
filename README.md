@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="icon.png" alt="Disc Custom Firmware Installer icon" width="128" height="128">
+  <img src="assets/icon.png" alt="Disc Custom Firmware Installer icon" width="128" height="128">
 </p>
 <h1 align="center">Disc Custom Firmware Installer</h1>
 
@@ -98,11 +98,13 @@ make test
 make
 ```
 
+The minimal installer ZIP is `.build/disc-custom-firmware-installer.zip`.
+
 For the SDCR build, also install CMake, fakeroot and Python 3.11+ with FontTools. `make sdcr` builds `.build/sdcr/disc-custom-firmware-installer.zip` from the reviewed SDCR source and latest stable OTA. `make sdcr-test` also runs the handoff and display tests (requires Bubblewrap and `qemu-mipsel-static`).
 
 For a release, `python3 sdcr/release.py` uses the latest stable SDCR assets and tests the exact packaged image. If no stable release exists, it builds the current SDCR `main` commit with the latest stable OTA. A failed download or verification stops the build. The ZIP, checksum and `sdcr-build-info.txt` go in `.build/sdcr-release/`. This requires authenticated `gh`, the test dependencies above, PyUSB and Unicorn.
 
-Optional: `bash build-dropbear-rootfs.sh stock-2.73.squashfs custom.squashfs` adds the DiscSSH startup hook to a stock MainOS image.
+Optional: `bash scripts/build-dropbear-rootfs.sh stock-2.73.squashfs custom.squashfs` adds the DiscSSH startup hook to a stock MainOS image.
 
 </details>
 

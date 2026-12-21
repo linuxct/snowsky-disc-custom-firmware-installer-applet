@@ -7,7 +7,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include "../snowsky-disc-sdk/include/disc_hw.h"
+#include <disc_hw.h>
 #include "ui.h"
 #include "installer.h"
 

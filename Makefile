@@ -17,16 +17,17 @@ NAME := disc-custom-firmware-installer
 RECOVERY := recovery-rootfs.squashfs
 APP := card/$(NAME)
 
-ENGINE := session.c device.c gpio.c nand.c squash.c
-SHARED := $(ENGINE) ui.c $(SDK)/display.c
-HEADERS := session.h device.h gpio.h nand.h image.h ui.h $(SDK)/include/display.h
-CFLAGS := $(ABI) -Os -Wall -Wextra -Werror -D_FILE_OFFSET_BITS=64 -ffunction-sections -fdata-sections -I.build -I$(SDK)/include
+ENGINE := src/session.c src/device.c src/gpio.c src/nand.c src/squash.c
+ENGINE_HEADERS := src/session.h src/device.h src/gpio.h src/nand.h src/image.h
+SHARED := $(ENGINE) src/ui.c $(SDK)/display.c
+HEADERS := $(ENGINE_HEADERS) src/ui.h $(SDK)/include/display.h
+CFLAGS := $(ABI) -Os -Wall -Wextra -Werror -D_FILE_OFFSET_BITS=64 -ffunction-sections -fdata-sections -Isrc -I.build -I$(SDK)/include
 LDLIBS := -Wl,--gc-sections,-rpath-link,$(LIB) -L$(LIB) -l:libcrypto.so.1.1
 HOSTCC ?= cc
 HOSTFLAGS := -std=gnu11 -D_FILE_OFFSET_BITS=64 -Os -Wall -Wextra -Werror
 
 .PHONY: all clean test
-all: $(NAME).zip
+all: .build/$(NAME).zip
 
 .build $(APP):
 	mkdir -p $@
@@ -43,22 +44,22 @@ all: $(NAME).zip
 	curl -fsSL https://raw.githubusercontent.com/zlib-ng/minizip-ng/2.9.1/$*.h -o $@
 	echo '$(HASH)  $@' | sha256sum -c -
 
-INSTALLER := installer.c verify.c $(ENGINE)
-INSTALLER_INPUTS := $(INSTALLER) installer.h verify.h session.h device.h gpio.h nand.h image.h \
+INSTALLER := src/installer.c src/verify.c $(ENGINE)
+INSTALLER_INPUTS := $(INSTALLER) src/installer.h src/verify.h $(ENGINE_HEADERS) \
                     .build/libs .build/mz.h .build/mz_strm.h .build/mz_zip.h .build/mz_zip_rw.h
 
-$(APP)/$(NAME): app.c $(INSTALLER_INPUTS) $(SHARED) $(HEADERS) .build/recovery-id.h $(SDK)/include/disc_hw.h Makefile | $(APP)
-	$(CC) $(CFLAGS) -DHAVE_STDINT_H app.c installer.c verify.c $(SHARED) $(LDLIBS) \
+$(APP)/$(NAME): src/app.c $(INSTALLER_INPUTS) $(SHARED) $(HEADERS) .build/recovery-id.h $(SDK)/include/disc_hw.h Makefile | $(APP)
+	$(CC) $(CFLAGS) -DHAVE_STDINT_H $(filter %.c,$^) $(LDLIBS) \
 		-l:libdisc_hw.so.1 -l:libminizip.so.2.5 -s -o $@
 
 recovery/recovery-ui: recovery/recovery-ui.c $(SHARED) $(HEADERS) .build/libs Makefile
 	$(CC) $(CFLAGS) -s -o $@ recovery/recovery-ui.c $(SHARED) $(LDLIBS)
 
 .build/stock-recovery.squashfs: | .build
-	bash fetch-stock-recovery.sh .build
+	bash scripts/fetch-stock-recovery.sh .build
 
-recovery/$(RECOVERY): .build/stock-recovery.squashfs recovery/recovery-ui recovery/S98FIIO_recovery build-recovery.sh session.h
-	bash build-recovery.sh $< $@
+recovery/$(RECOVERY): .build/stock-recovery.squashfs recovery/recovery-ui recovery/S98FIIO_recovery scripts/build-recovery.sh src/session.h
+	bash scripts/build-recovery.sh $< $@
 
 $(APP)/$(RECOVERY): recovery/$(RECOVERY) | $(APP)
 	cp $< $@
@@ -66,13 +67,13 @@ $(APP)/$(RECOVERY): recovery/$(RECOVERY) | $(APP)
 .build/recovery-id.h: $(APP)/$(RECOVERY) | .build
 	digest=$$(sha256sum $<) && printf '#define PACKAGED_RECOVERY_SHA "%s"\n' "$${digest%% *}" > $@
 
-.build/test_image: tests/test_image.c squash.c image.h Makefile | .build
+.build/test_image: tests/test_image.c src/squash.c src/image.h Makefile | .build
 	$(HOSTCC) $(HOSTFLAGS) $< -lcrypto -o $@
 
-.build/test_nand: tests/test_nand.c nand.c session.c device.c gpio.c squash.c $(HEADERS) Makefile | .build
-	$(HOSTCC) $(HOSTFLAGS) $< gpio.c squash.c -lcrypto -o $@
+.build/test_nand: tests/test_nand.c $(ENGINE) $(ENGINE_HEADERS) Makefile | .build
+	$(HOSTCC) $(HOSTFLAGS) $< src/gpio.c src/squash.c -lcrypto -o $@
 
-.build/test_power: tests/test_power.c tests/power_lines.h device.c gpio.c device.h gpio.h session.h Makefile | .build
+.build/test_power: tests/test_power.c tests/power_lines.h src/device.c src/gpio.c src/device.h src/gpio.h src/session.h Makefile | .build
 	$(HOSTCC) $(HOSTFLAGS) $< -o $@
 
 test: .build/test_image .build/test_nand .build/test_power
@@ -80,17 +81,16 @@ test: .build/test_image .build/test_nand .build/test_power
 	.build/test_nand
 	.build/test_power
 
-$(APP)/icon.png: icon.png | $(APP)
-	cp icon.png $@
+$(APP)/%: assets/% | $(APP)
+	cp $< $@
 
-$(NAME).zip: $(APP)/$(NAME) $(APP)/$(RECOVERY) app.json $(APP)/icon.png
-	cp app.json $(APP)/
+.build/$(NAME).zip: $(APP)/$(NAME) $(APP)/$(RECOVERY) $(APP)/app.json $(APP)/icon.png | .build
 	rm -f $@
 	cd card && zip -q ../$@ $(NAME)/{app.json,$(NAME),$(RECOVERY),icon.png}
 
 # Keep the release ZIP independent until the SDCR handoff is hardware-tested.
-include sdcr.mk
+include sdcr/build.mk
 
 clean:
 	rm -rf .build
-	rm -f $(APP)/$(NAME) $(APP)/$(RECOVERY) $(APP)/app.json $(APP)/icon.png $(NAME).zip recovery/recovery-ui
+	rm -f $(APP)/$(NAME) $(APP)/$(RECOVERY) $(APP)/app.json $(APP)/icon.png recovery/recovery-ui

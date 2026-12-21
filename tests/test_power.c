@@ -81,8 +81,8 @@ static ssize_t board_pread(int fd, void *buf, size_t n, off_t off) {
 #define write board_write
 #define pwrite board_pwrite
 #define pread board_pread
-#include "../gpio.c"
-#include "../device.c"
+#include "../src/gpio.c"
+#include "../src/device.c"
 #undef close
 #undef opendir
 

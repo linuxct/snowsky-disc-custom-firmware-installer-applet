@@ -1,7 +1,7 @@
 #ifndef DISC_UI_H
 #define DISC_UI_H
 
-#include "../snowsky-disc-sdk/include/display.h"
+#include <display.h>
 
 enum { WHITE = 0xf3f7fa, MUTED = 0x98b2ca, GREEN = 0x6eebbd,
        AMBER = 0xffc674, RED = 0xff6b6b };

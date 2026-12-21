@@ -5,7 +5,7 @@
 # versions. Version-independent: the recovery OS version is read from the OTA
 # manifest inside the zip (recovery/ota_v<N>), not assumed.
 #
-# Usage: fetch-stock-recovery.sh <output-dir>
+# Usage: bash scripts/fetch-stock-recovery.sh <output-dir>
 #   Prints two lines to stdout on success:
 #     RECOVERY_VERSION=<n>
 #     RECOVERY_SHA256=<hex>

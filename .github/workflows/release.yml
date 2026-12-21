@@ -79,7 +79,7 @@ jobs:
         run: |
           out="$PWD/.build"
           mkdir -p "$out"
-          bash fetch-stock-recovery.sh "$out" > "$out/recovery.env"
+          bash scripts/fetch-stock-recovery.sh "$out" > "$out/recovery.env"
           mapfile -t kv < "$out/recovery.env"
           for line in "${kv[@]}"; do
             case "$line" in
@@ -96,10 +96,11 @@ jobs:
       - name: Build and verify the installer app + zip
         run: |
           make -j"$(nproc)"
+          cd .build
           unzip -t disc-custom-firmware-installer.zip
           # Verify the packaged recovery image matches what we built.
           unzip -p disc-custom-firmware-installer.zip disc-custom-firmware-installer/recovery-rootfs.squashfs > "$RUNNER_TEMP/packed-recovery.squashfs"
-          cmp "$RUNNER_TEMP/packed-recovery.squashfs" recovery/recovery-rootfs.squashfs
+          cmp "$RUNNER_TEMP/packed-recovery.squashfs" ../recovery/recovery-rootfs.squashfs
           # Verify the app executable is a little-endian MIPS32R2 binary.
           unzip -p disc-custom-firmware-installer.zip disc-custom-firmware-installer/disc-custom-firmware-installer > "$RUNNER_TEMP/app"
           readelf -h "$RUNNER_TEMP/app" | grep -F 'little endian'
@@ -108,6 +109,7 @@ jobs:
           sha256sum disc-custom-firmware-installer.zip > disc-custom-firmware-installer.zip.sha256
 
       - name: Record build metadata
+        working-directory: .build
         run: |
           {
             echo "RECOVERY_VERSION=${{ steps.recovery.outputs.recovery_version }}"
@@ -129,10 +131,11 @@ jobs:
         with:
           name: disc-custom-firmware-installer
           if-no-files-found: error
+          include-hidden-files: true
           path: |
-            disc-custom-firmware-installer.zip
-            disc-custom-firmware-installer.zip.sha256
-            build-info.txt
+            .build/disc-custom-firmware-installer.zip
+            .build/disc-custom-firmware-installer.zip.sha256
+            .build/build-info.txt
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

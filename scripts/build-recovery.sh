@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Build the custom recovery squashfs (stock recovery rootfs + installer overlay).
 set -euo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
 
 stock=${1:?usage: build-recovery.sh <stock-recovery-rootfs.squashfs> [out] [expected-sha256]}
 out=${2:-recovery/recovery-rootfs.squashfs}
 expected_sha=${3:-}
 
 # The applet must be able to identify and restore this exact stock build.
-stock_sha=$(awk '$2 == "STOCK_SHA" {gsub(/"/, "", $3); print $3}' session.h)
+stock_sha=$(awk '$2 == "STOCK_SHA" {gsub(/"/, "", $3); print $3}' src/session.h)
 actual_sha=$(sha256sum "$stock" | awk '{print $1}')
 if [[ "$actual_sha" != "$stock_sha" || ( -n "$expected_sha" && "$actual_sha" != "$expected_sha" ) ]]; then
   echo "error: expected stock recovery 18 ($stock_sha), got $actual_sha" >&2
