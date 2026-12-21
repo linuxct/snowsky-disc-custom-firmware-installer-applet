@@ -18,6 +18,7 @@ for pin in 45 46 47; do
     mkdir "$gpio"
     touch "$gpio/direction"
     echo 1 > "$gpio/value"
+    ln "$gpio/value" "$tmp/work/button$pin"
 done
 truncate -s 1555200 "$tmp/dev/fb0"
 run=(timeout 30 bwrap --die-with-parent --unshare-all --clearenv --ro-bind "$tmp/root" /

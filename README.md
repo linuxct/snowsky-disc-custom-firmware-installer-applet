@@ -19,12 +19,14 @@ Install a custom MainOS on the SNOWSKY DISC from an SD card.
 
 Choose **`disc-custom-firmware-installer-sdcr.zip`** for [Snowsky Disc Custom Recovery](https://github.com/linuxct/snowsky-disc-custom-recovery). This is an experimental alternative to the minimal installer above. The two-boot install has not been verified on hardware. Extract **one** ZIP at the card root, replacing the whole applet folder.
 
-Use **VOL+ / VOL−** to move and **PLAY** to select. Confirmations start on **Cancel**. Tapping a write action highlights it; press **PLAY** to approve.
+Tap **VOL+ / VOL−** for one row or hold to scroll. **PLAY** selects once per press. Confirmations start on **Cancel**. Tapping a write action highlights it; press **PLAY** to approve.
 
 - **Install firmware** — select **I agree** to allow installation of SDCR. Choose a `.squashfs` from the card root or applet folder, check its SHA-256 and confirm the installation. The applet installs and verifies SDCR, then restarts. SDCR backs up MainOS and installs the chosen image automatically. Leave the card inserted through both reboots.
 - **Install SDCR** — replace Recovery only. MainOS, SPL and the boot selection stay unchanged.
 - **Reboot to recovery** — opens the menu without installing anything. Available only when installed Recovery matches this build of SDCR and no install is pending.
 - **Restore stock** — available with `recovery-backup.mtd` at the card root. Only verified stock v18 is accepted.
+
+In SDCR, **Backup** saves MainOS, Recovery, SPL or userdata to the SD card. Userdata includes private files and is not encrypted. **Restore** accepts MainOS backups and the verified original `stock-spl.bin` at the card root. Recovery, userdata and `custom-spl.bin` are backup-only in SDCR.
 
 If installation stops in SDCR, use **Retry**, **Choose image** or **Restore**. **Boot MainOS** is available only before any erase attempt. Wait for **Safe to remove SD** before changing cards.
 

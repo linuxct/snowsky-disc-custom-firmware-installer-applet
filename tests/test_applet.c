@@ -27,6 +27,41 @@ static void snapshot(int id) {
 }
 
 enum key __real_platform_poll(void);
+
+/* Exercise the shared input gate with the real applet framebuffer and
+ * the harness's GPIO files, not the scripted menu edges below. */
+static enum key poll_after(unsigned ms) {
+    lv_tick_inc(ms);
+    return __real_platform_poll();
+}
+
+static void held_buttons(void) {
+    struct home menu = home_page(0, 0);
+    view_show(&menu.page, 0);
+    platform_release();
+    lv_refr_now(NULL);
+    assert(poll_after(0) == NAV_NONE && poll_after(100) == NAV_NONE);
+    const enum key actions[] = {NAV_PREV, NAV_NEXT, NAV_SELECT};
+    for (int i = 0; i < 3; ++i) {
+        char path[32];
+        snprintf(path, sizeof path, "/tmp/button%d", 45 + i);
+        int fd = open(path, O_WRONLY);
+        assert(fd >= 0 && pwrite(fd, "0", 1, 0) == 1);
+        assert(poll_after(0) == NAV_NONE && poll_after(40) == actions[i]);
+        if (actions[i] == NAV_SELECT) {
+            assert(poll_after(2000) == NAV_NONE);
+            platform_release();
+            lv_refr_now(NULL);
+            assert(poll_after(10) == NAV_NONE && poll_after(2000) == NAV_NONE);
+        } else {
+            assert(poll_after(300) == NAV_NONE && poll_after(200) == actions[i]);
+            assert(poll_after(100) == NAV_NONE && poll_after(80) == actions[i]);
+        }
+        assert(pwrite(fd, "1", 1, 0) == 1 && !close(fd));
+        assert(poll_after(0) == NAV_NONE && poll_after(100) == NAV_NONE);
+    }
+}
+
 enum key __wrap_platform_poll(void) {
     assert(__real_platform_poll() != NAV_LOST);
     char key = *keys++;
@@ -93,6 +128,7 @@ static void drive(const char *events) {
 
 int main(void) {
     assert(!chdir(CARD "/" APP_FOLDER) && !panel_open(0));
+    held_buttons();
     /* Without verified SDCR or a backup, two steps down opens About. */
     drive("0ddpApup");
     drive("pBpup");   /* Cancel the recovery warning. */
