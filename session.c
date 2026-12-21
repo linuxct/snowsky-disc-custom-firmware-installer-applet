@@ -21,7 +21,7 @@ struct request {
     char magic[8];
     uint64_t size;
     unsigned char sha[SHA_LEN];
-    char path[160];
+    char path[REQUEST_PATH_BYTES];
     uint32_t state;
     uint32_t backup_size;
     unsigned char backup_sha[SHA_LEN];
@@ -332,14 +332,65 @@ static const char *clear_request(void) {
     return flush_dir(STATE_DIR) ? "Cannot sync userdata" : NULL;
 }
 
-/* MainOS holds the lock. Replacing recovery alone never arms an install or
- * changes the boot selector, even if an old request was left behind. */
-static const char *replace_recovery(const struct image *recovery) {
+#ifdef SDCR_BUILD
+/* MainOS holds the lock. Never turn a standalone boot into an automatic
+ * install, or replace Recovery while it may be the only bootable slot. */
+static const char *require_idle(struct nand *ota) {
+    if (install_state() != NO_REQUEST) return "Install pending or unreadable";
+    return nand_require_main(ota);
+}
+
+static const char *installed_sdcr(uint64_t size, const char *sha, int boot) {
+    if (!size || size > RECOV_MAX || !sha) return "Invalid Recovery identity";
+    const char *err = device_lock(0);
+    if (err) return err;
+    struct nand *ota = NULL, *target = NULL;
+    err = boot ? nand_open(&ota, PART_OTA, NULL) : nand_open_readonly(&ota, PART_OTA);
+    if (!err) err = require_idle(ota);
+    if (!err) err = nand_open_readonly(&target, PART_RECOVERY);
+    unsigned char digest[SHA_LEN];
+    if (!err) err = nand_backup_digest(target, size, digest);
+    if (!err) {
+        char hex[65];
+        sha_text(digest, hex);
+        if (strcmp(hex, sha)) err = "Recovery SHA-256 mismatch";
+    }
+    if (!err && boot) err = check_power();
+    if (!err) err = require_idle(ota);
+    if (!err && boot) err = nand_flag(ota, 1);
+    nand_close(target);
+    nand_close(ota);
+    device_unlock();
+    return err;
+}
+
+const char *check_sdcr(uint64_t size, const char *sha) {
+    return installed_sdcr(size, sha, 0);
+}
+
+const char *boot_sdcr(uint64_t size, const char *sha) {
+    return installed_sdcr(size, sha, 1);
+}
+#endif
+
+/* MainOS holds the lock. Only a new install needs a stock backup. */
+static const char *replace_recovery(const struct image *recovery, struct nand *ota, int restore) {
     struct nand *target = NULL;
-    const char *err = nand_open(&target, PART_RECOVERY, installer_log());
+#ifdef SDCR_BUILD
+    const char *err = require_idle(ota);
+    if (err) return err;
+#else
+    (void)ota;
+    const char *err;
+#endif
+    err = nand_open(&target, PART_RECOVERY, installer_log());
     if (!err) err = nand_fits(target, recovery->size);
-    if (!err) err = preserve_stock(target);
+    if (!err && !restore) err = preserve_stock(target);
+#ifdef SDCR_BUILD
+    if (!err) err = require_idle(ota);
+#else
     if (!err) err = clear_request();
+#endif
     if (!err) err = check_power();
     if (!err) err = nand_flash(target, recovery, NULL, NULL);
     nand_close(target);
@@ -349,8 +400,13 @@ static const char *replace_recovery(const struct image *recovery) {
 const char *reinstall_recovery(const struct image *recovery) {
     const char *err = device_lock(0);
     if (err) return err;
+    struct nand *ota = NULL;
     err = check_power();
-    if (!err) err = replace_recovery(recovery);
+#ifdef SDCR_BUILD
+    if (!err) err = nand_open_readonly(&ota, PART_OTA);
+#endif
+    if (!err) err = replace_recovery(recovery, ota, 0);
+    nand_close(ota);
     device_unlock();
     return err;
 }
@@ -365,9 +421,12 @@ const char *prepare_install(const char *source, const struct image *payload,
     if (!err) err = check_power();
     if (!err) err = nand_preflight_main(payload->size);
     if (!err) err = nand_open(&ota, PART_OTA, installer_log());
-    if (!err) err = replace_recovery(recovery);
+    if (!err) err = replace_recovery(recovery, ota, 0);
     if (!err) err = make_request(&req, source, payload);
     if (!err) err = check_power();
+#ifdef SDCR_BUILD
+    if (!err) err = require_idle(ota);
+#endif
     if (!err) {
         err = publish_request(&req);
         if (!err) err = nand_flag(ota, 1);
@@ -380,23 +439,24 @@ const char *prepare_install(const char *source, const struct image *payload,
 
 const char *restore_recovery(void) {
     struct image img;
-    struct nand *target = NULL, *ota = NULL;
+    struct nand *ota = NULL;
     const char *err = device_lock(0);
     if (err) return err;
     err = open_stock(&img, BACKUP);
     if (!err) {
+#ifdef SDCR_BUILD
+        err = nand_open_readonly(&ota, PART_OTA);
+#else
         err = nand_open(&ota, PART_OTA, installer_log());
-        if (!err) err = nand_open(&target, PART_RECOVERY, installer_log());
-        if (!err) err = nand_fits(target, img.size);
-        if (!err) err = clear_request();
-        if (!err) err = check_power();
-        if (!err) err = nand_flash(target, &img, NULL, NULL);
+#endif
+        if (!err) err = replace_recovery(&img, ota, 1);
+#ifndef SDCR_BUILD
         if (!err) err = check_power();
         if (!err) err = nand_flag(ota, 0);
+#endif
         close(img.fd);
     }
-    if (target) nand_close(target);
-    if (ota) nand_close(ota);
+    nand_close(ota);
     device_unlock();
     return err;
 }

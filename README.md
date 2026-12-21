@@ -15,6 +15,21 @@ Install a custom MainOS on the SNOWSKY DISC from an SD card.
 - **SD card:** leave 128 MiB free for the previous MainOS, plus 16 MiB for a stock recovery backup.
 - **MainOS:** a trusted, unencrypted LZO SquashFS 4.0 image for your kernel, up to 120 MiB.
 
+## SDCR build
+
+Choose **`disc-custom-firmware-installer-sdcr.zip`** for [Snowsky Disc Custom Recovery](https://github.com/linuxct/snowsky-disc-custom-recovery). This is an experimental alternative to the minimal installer above. The two-boot install has not been verified on hardware. Extract **one** ZIP at the card root, replacing the whole applet folder.
+
+Use **VOL+ / VOL−** to move and **PLAY** to select. Confirmations start on **Cancel**. Tapping a write action highlights it; press **PLAY** to approve.
+
+- **Install firmware** — select **I agree** to allow installation of SDCR. Choose a `.squashfs` from the card root or applet folder, check its SHA-256 and confirm the installation. The applet installs and verifies SDCR, then restarts. SDCR backs up MainOS and installs the chosen image automatically. Leave the card inserted through both reboots.
+- **Install SDCR** — replace Recovery only. MainOS, SPL and the boot selection stay unchanged.
+- **Reboot to recovery** — opens the menu without installing anything. Available only when installed Recovery matches this build of SDCR and no install is pending.
+- **Restore stock** — available with `recovery-backup.mtd` at the card root. Only verified stock v18 is accepted.
+
+If installation stops in SDCR, use **Retry**, **Choose image** or **Restore**. **Boot MainOS** is available only before any erase attempt. Wait for **Safe to remove SD** before changing cards.
+
+The instructions below describe **`disc-custom-firmware-installer.zip`** with minimal recovery.
+
 ## Install MainOS
 
 1. Extract the ZIP to the SD card root. When updating, replace the whole `disc-custom-firmware-installer/` folder.
@@ -82,6 +97,10 @@ Install the Ingenic MIPS toolchain, host C and OpenSSL development packages, `sq
 make test
 make
 ```
+
+For the SDCR build, also install CMake, fakeroot and Python 3.11+ with FontTools. `make sdcr` builds `.build/sdcr/disc-custom-firmware-installer.zip` from the reviewed SDCR source and latest stable OTA. `make sdcr-test` also runs the handoff and display tests (requires Bubblewrap and `qemu-mipsel-static`).
+
+For a release, `python3 sdcr/release.py` uses the latest stable SDCR assets and tests the exact packaged image. If no stable release exists, it builds the current SDCR `main` commit with the latest stable OTA. A failed download or verification stops the build. The ZIP, checksum and `sdcr-build-info.txt` go in `.build/sdcr-release/`. This requires authenticated `gh`, the test dependencies above, PyUSB and Unicorn.
 
 Optional: `bash build-dropbear-rootfs.sh stock-2.73.squashfs custom.squashfs` adds the DiscSSH startup hook to a stock MainOS image.
 

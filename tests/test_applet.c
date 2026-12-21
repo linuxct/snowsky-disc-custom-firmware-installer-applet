@@ -1,0 +1,133 @@
+/* Link the applet against the real LVGL, framebuffer, image validator and
+ * card code. Substitute key edges and the privileged device boundary only. */
+#define main app_main
+#include "../sdcr/main.c"
+#undef main
+#include <assert.h>
+#include <lvgl/lvgl.h>
+
+static const char *keys, *selected;
+static int trusted, installs, boots, flashes, restores, reboots, lose_trust;
+static const char *shots[] = {"home", "verified", "root", "folder", "firmware", "approve",
+                              "install-sdcr", "reboot", "restore", "rejected",
+                              "about", "consent", "agree", "restore-menu"};
+
+static void snapshot(int id) {
+    char path[96];
+    snprintf(path, sizeof path, "/tmp/%s.bgra", shots[id]);
+    int fd = open("/dev/fb0", O_RDONLY);
+    FILE *f = fopen(path, "wb");
+    uint32_t line[360];
+    assert(fd >= 0 && f);
+    for (int i = 359; i >= 0; --i) {
+        assert(pread(fd, line, sizeof line, i * sizeof line) == sizeof line);
+        for (int j = 359; j >= 0; --j) assert(fwrite(line + j, 4, 1, f) == 1);
+    }
+    assert(!close(fd) && !fclose(f));
+}
+
+enum key __real_platform_poll(void);
+enum key __wrap_platform_poll(void) {
+    assert(__real_platform_poll() != NAV_LOST);
+    char key = *keys++;
+    switch (key) {
+    case 'u': return NAV_PREV;
+    case 'd': return NAV_NEXT;
+    case 'p': return NAV_SELECT;
+    case 't': lv_tick_inc(45000); break;
+    case '!': lose_trust = 1; break;
+    default:
+        if (key >= '0' && key <= '9') snapshot(key - '0');
+        else { assert(key >= 'A' && key <= 'D'); snapshot(10 + key - 'A'); }
+    }
+    return NAV_NONE;
+}
+
+static void identity(uint64_t size, const char *sha) {
+    static char hex[65];
+    static uint64_t bytes;
+    if (!bytes) {
+        struct image image;
+        assert(!image_open(&image, RECOVERY_IMG, RECOV_MAX));
+        sha_text(image.sha, hex);
+        bytes = image.size;
+        close(image.fd);
+    }
+    assert(size == bytes && !strcmp(sha, hex));
+}
+const char *__wrap_check_sdcr(uint64_t size, const char *sha) {
+    identity(size, sha);
+    return trusted ? NULL : "Recovery SHA-256 mismatch";
+}
+const char *__wrap_boot_sdcr(uint64_t size, const char *sha) {
+    identity(size, sha);
+    ++boots;
+    if (lose_trust) trusted = 0;
+    return trusted ? NULL : "Recovery SHA-256 mismatch";
+}
+const char *__wrap_image_check_boot(const struct image *img, int recovery) {
+    if (recovery) assert(img->size == PACKAGED_RECOVERY_SIZE);
+    return image_check_header(img);
+}
+const char *__wrap_reinstall_recovery(const struct image *img) {
+    assert(img->size == PACKAGED_RECOVERY_SIZE);
+    ++installs;
+    trusted = 1;
+    return NULL;
+}
+const char *__wrap_prepare_install(const char *path, const struct image *os, const struct image *sdcr) {
+    assert(selected && !strcmp(path, selected) && sdcr->size == PACKAGED_RECOVERY_SIZE);
+    struct stat expected, actual;
+    assert(!stat(selected, &expected) && !fstat(os->fd, &actual) && expected.st_ino == actual.st_ino);
+    ++flashes;
+    return "Simulated write failure";
+}
+const char *__wrap_restore_recovery(void) { ++restores; return "Backup rejected"; }
+int __wrap_reboot(int how) { assert(how == RB_AUTOBOOT); ++reboots; return -1; }
+
+static void drive(const char *events) {
+    keys = events;
+    struct versions now = {.main_os = 273, .recovery = 18};
+    assert(!run(&now) && !*keys);
+}
+
+int main(void) {
+    assert(!chdir(CARD "/" APP_FOLDER) && !panel_open(0));
+    /* Without verified SDCR or a backup, two steps down opens About. */
+    drive("0ddpApup");
+    drive("pBpup");   /* Cancel the recovery warning. */
+    drive("pdCtup");  /* Timing out with I agree focused is still Cancel. */
+    assert(!installs && !boots && !flashes && !restores && !reboots);
+    drive("dp6dp" "p" "1up");
+    assert(installs == 1 && trusted && !boots && !flashes && !reboots);
+    drive("ddp7pup");
+    drive("ddpdtup");
+    assert(!boots && !reboots);
+    drive("ddpd!p9pup");
+    assert(!trusted && boots == 1 && !reboots);
+    trusted = 1;
+    lose_trust = 0;
+    drive("ddpdp" "pup");
+    assert(boots == 2 && reboots == 1 && !flashes);
+    /* The duplicate filename in the other folder must not win. */
+    selected = "./MainOS.squashfs";
+    drive("pdp" "2p3p4d5p" "pup");
+    selected = CARD "/MainOS.squashfs";
+    drive("pdp" "dpdp" "pup");
+    assert(flashes == 2 && reboots == 1);
+    drive("pdp" "pupupup"); /* Folder -> parent -> menu -> Exit. */
+    assert(!unlink("MainOS.squashfs"));
+    drive("pdp" "pup"); /* Agree to SDCR, then cancel the single image. */
+    assert(flashes == 2 && installs == 1 && reboots == 1);
+    int fd = open(BACKUP, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    assert(fd >= 0 && !close(fd));
+    drive("dddDp8dp" "pup");
+    assert(restores == 1 && reboots == 1);
+    assert(!truncate(RECOVERY_IMG, PACKAGED_RECOVERY_SIZE - 1));
+    struct image bad;
+    const char *err = open_packaged_recovery(&bad, 0);
+    assert(err && !strcmp(err, "Wrong recovery image") && bad.fd == -1);
+    panel_close();
+    puts("MIPS applet: About, SDCR consent, selection, cancellation, timeout, lost trust, recovery only, reboot and restore passed");
+    return 0;
+}

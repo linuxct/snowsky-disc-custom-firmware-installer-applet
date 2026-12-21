@@ -17,7 +17,8 @@ NAME := disc-custom-firmware-installer
 RECOVERY := recovery-rootfs.squashfs
 APP := card/$(NAME)
 
-SHARED := session.c device.c gpio.c nand.c squash.c ui.c $(SDK)/display.c
+ENGINE := session.c device.c gpio.c nand.c squash.c
+SHARED := $(ENGINE) ui.c $(SDK)/display.c
 HEADERS := session.h device.h gpio.h nand.h image.h ui.h $(SDK)/include/display.h
 CFLAGS := $(ABI) -Os -Wall -Wextra -Werror -D_FILE_OFFSET_BITS=64 -ffunction-sections -fdata-sections -I.build -I$(SDK)/include
 LDLIBS := -Wl,--gc-sections,-rpath-link,$(LIB) -L$(LIB) -l:libcrypto.so.1.1
@@ -42,8 +43,12 @@ all: $(NAME).zip
 	curl -fsSL https://raw.githubusercontent.com/zlib-ng/minizip-ng/2.9.1/$*.h -o $@
 	echo '$(HASH)  $@' | sha256sum -c -
 
-$(APP)/$(NAME): app.c verify.c verify.h $(SHARED) $(HEADERS) .build/libs .build/recovery-id.h .build/mz.h .build/mz_strm.h .build/mz_zip.h .build/mz_zip_rw.h $(SDK)/include/disc_hw.h Makefile | $(APP)
-	$(CC) $(CFLAGS) -DHAVE_STDINT_H app.c verify.c $(SHARED) $(LDLIBS) \
+INSTALLER := installer.c verify.c $(ENGINE)
+INSTALLER_INPUTS := $(INSTALLER) installer.h verify.h session.h device.h gpio.h nand.h image.h \
+                    .build/libs .build/mz.h .build/mz_strm.h .build/mz_zip.h .build/mz_zip_rw.h
+
+$(APP)/$(NAME): app.c $(INSTALLER_INPUTS) $(SHARED) $(HEADERS) .build/recovery-id.h $(SDK)/include/disc_hw.h Makefile | $(APP)
+	$(CC) $(CFLAGS) -DHAVE_STDINT_H app.c installer.c verify.c $(SHARED) $(LDLIBS) \
 		-l:libdisc_hw.so.1 -l:libminizip.so.2.5 -s -o $@
 
 recovery/recovery-ui: recovery/recovery-ui.c $(SHARED) $(HEADERS) .build/libs Makefile
@@ -82,6 +87,9 @@ $(NAME).zip: $(APP)/$(NAME) $(APP)/$(RECOVERY) app.json $(APP)/icon.png
 	cp app.json $(APP)/
 	rm -f $@
 	cd card && zip -q ../$@ $(NAME)/{app.json,$(NAME),$(RECOVERY),icon.png}
+
+# Keep the release ZIP independent until the SDCR handoff is hardware-tested.
+include sdcr.mk
 
 clean:
 	rm -rf .build

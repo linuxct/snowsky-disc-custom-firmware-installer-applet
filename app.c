@@ -1,25 +1,15 @@
 #include <dirent.h>
-#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
-#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
-#include <sys/statvfs.h>
-#include <time.h>
 #include <unistd.h>
 #include "../snowsky-disc-sdk/include/disc_hw.h"
 #include "ui.h"
-#include "verify.h"
-#include "session.h"
-#include "recovery-id.h"
-
-#define INPUT "update.zip"
-#define PRODUCT "SNOWSKY_DISC"
-#define VERSION_FILE "/etc/product_version/version.in"
+#include "installer.h"
 
 /* Candidates offered for installation: plain *.squashfs MainOS images found
  * in the app folder (cwd) or at the SD-card root. The recovery image is not a
@@ -84,33 +74,7 @@ static int scan_candidates(void) {
     return g_ncand;
 }
 
-/* Sync each applet diagnostic and include memory headroom for OOM reports. */
 static const char *LAST_STEP = "start";
-static void dlog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-static void dlog(const char *fmt, ...) {
-    FILE *logf = installer_log();
-    if (!logf) return;
-    va_list ap;
-    va_start(ap, fmt);
-    fprintf(logf, "[%ld] ", (long)time(NULL));
-    vfprintf(logf, fmt, ap);
-    fputc('\n', logf);
-    va_end(ap);
-    /* Also dump current memory headroom. */
-    FILE *mi = fopen("/proc/meminfo", "r");
-    if (mi) {
-        char line[128];
-        while (fgets(line, sizeof line, mi)) {
-            if (!strncmp(line, "MemTotal:", 9) || !strncmp(line, "MemFree:", 8) ||
-                !strncmp(line, "MemAvailable:", 13)) {
-                fputs(line, logf);
-            }
-        }
-        fclose(mi);
-    }
-    fflush(logf);
-    fsync(fileno(logf));
-}
 
 /* Record the last step reached so a hard crash (segfault/OOM-kill) still
  * leaves a breadcrumb even if the dying process cannot run normal logging. */
@@ -299,39 +263,6 @@ static int pick_image(char *out, size_t out_len) {
     }
 }
 
-static int current_version(struct versions *v) {
-    FILE *f = fopen(VERSION_FILE, "r");
-    if (!f) return 0;
-    /* Only signed OTA downgrade protection needs the reported recovery
-     * version. Custom MainOS builds may omit it or report a non-number. */
-    char line[128], os[16];
-    int ok = fscanf(f, "PRODUCT=" PRODUCT "\nMAIN_OS_VER=%6d\n", &v->main_os) == 1 &&
-             fgets(line, sizeof line, f);
-    v->recovery = -1;
-    if (ok && !strncmp(line, "RECOVERY_OS_VER=", sizeof "RECOVERY_OS_VER=" - 1)) {
-        int version;
-        char extra;
-        if (sscanf(line, "RECOVERY_OS_VER=%6d %c", &version, &extra) == 1 && version > 0)
-            v->recovery = version;
-        ok = fgets(line, sizeof line, f) != NULL;
-    }
-    fclose(f);
-    return ok && sscanf(line, "OS_TYPE=%15s", os) == 1 && !strcmp(os, "MAIN_OS");
-}
-
-/* The recovery image ships beside the executable inside the app folder. */
-static const char *recovery_path(char *out, size_t out_len) {
-    struct stat st;
-    if (!stat(RECOVERY_IMG, &st) && S_ISREG(st.st_mode)) {
-        snprintf(out, out_len, "%s", RECOVERY_IMG);
-        return NULL;
-    }
-    /* Fall back to the card root if the app was launched elsewhere. */
-    snprintf(out, out_len, CARD "/%s", RECOVERY_IMG);
-    if (!stat(out, &st) && S_ISREG(st.st_mode)) return NULL;
-    return "Missing recovery-rootfs.squashfs";
-}
-
 static int confirm_install(const char *rootfs, const struct image *payload,
                            const struct image *recovery, int preview) {
     char sha[65];
@@ -368,18 +299,6 @@ static int confirm_install(const char *rootfs, const struct image *payload,
 
 static struct image recovery;
 
-static const char *open_packaged_recovery(int preview) {
-    char recpath[128], sha[65];
-    const char *reason = recovery_path(recpath, sizeof recpath);
-    if (!reason) reason = image_open(&recovery, recpath, RECOV_MAX);
-    if (reason) return reason;
-    sha_text(recovery.sha, sha);
-    if (strcmp(sha, PACKAGED_RECOVERY_SHA)) reason = "Wrong recovery image";
-    if (!reason && !preview) reason = image_check_boot(&recovery, 1);
-    if (reason) close(recovery.fd);
-    return reason;
-}
-
 static int recovery_menu(void) {
     struct stat st;
     int have_backup = !lstat(BACKUP, &st) && S_ISREG(st.st_mode);
@@ -395,7 +314,7 @@ static int recovery_menu(void) {
           "recovery only", "Do not power off");
     if (screen_show(1)) return 1;
     set_step("reinstall-recovery");
-    const char *reason = open_packaged_recovery(0);
+    const char *reason = open_packaged_recovery(&recovery, 0);
     if (reason) return stop(reason);
     reason = reinstall_recovery(&recovery);
     close(recovery.fd);
@@ -409,7 +328,7 @@ static int recovery_menu(void) {
 
 static int custom_install(const char *rootfs, int preview) {
     static struct image payload;
-    const char *reason = open_packaged_recovery(preview);
+    const char *reason = open_packaged_recovery(&recovery, preview);
     if (reason) return stop(reason);
     reason = open_main_image(&payload, rootfs);
     if (reason) {
@@ -421,35 +340,6 @@ static int custom_install(const char *rootfs, int preview) {
     close(payload.fd);
     close(recovery.fd);
     return rc;
-}
-
-/* The player chooses among all candidate files. Do not silently leave a
- * different upgrade selected, or overwrite an existing recovery work tree. */
-static const char *card_status(const struct stat *source) {
-    struct stat card;
-    struct statvfs space;
-    if (stat(CARD, &card) || source->st_dev != card.st_dev || statvfs(CARD, &space)) return "Check SD card";
-    if ((unsigned long long)space.f_bavail * space.f_frsize < 256ULL*1024*1024) return "Need 256 MiB free";
-    DIR *dir = opendir(CARD);
-    if (!dir) return "Cannot read card";
-    const char *reason = NULL;
-    for (;;) {
-        errno = 0;
-        struct dirent *e = readdir(dir);
-        if (!e) {
-            if (errno) reason = "Cannot read card";
-            break;
-        }
-        const char *s = e->d_name;
-        const char *ext = strrchr(s, '.');
-        if (!strcasecmp(s, PRODUCT "_update_images") ||
-            (ext && !strcasecmp(ext, ".zip") && !strncasecmp(s, PRODUCT, sizeof PRODUCT - 1))) {
-            reason = "Existing OTA on card";
-            break;
-        }
-    }
-    closedir(dir);
-    return reason;
 }
 
 static void prompt(const struct versions *now, const struct versions *target) {
@@ -469,25 +359,7 @@ int main(int argc, char **argv) {
     signal(SIGABRT, crash_handler);
     dlog("=== app start argc=%d ===", argc);
     set_step("app-start");
-    if (argc == 3 && !strcmp(argv[1], "--check")) {
-        if (!is_zip(argv[2])) {
-            struct image img;
-            char sha[65];
-            const char *why = open_main_image(&img, argv[2]);
-            if (!why) {
-                why = image_check_boot(&img, 0);
-                close(img.fd);
-            }
-            if (why) { fprintf(stderr, "%s\n", why); return 1; }
-            sha_text(img.sha, sha);
-            printf("SquashFS boot files OK, SHA256 %s\n", sha);
-            return 0;
-        }
-        const char *reason = verify_ota(argv[2], &target);
-        if (reason) { fprintf(stderr, "%s\n", reason); return 1; }
-        printf("Verified OS %d and recovery %d\n", target.main_os, target.recovery);
-        return 0;
-    }
+    if (argc == 3 && !strcmp(argv[1], "--check")) return check_file(argv[2]);
     int preview = argc == 2 && !strcmp(argv[1], "--preview");
     if (argc != 1 && !preview) return 1;
     if (!current_version(&now)) return stop("Not DISC main OS");
@@ -523,13 +395,9 @@ int main(int argc, char **argv) {
             src = inpath;
         }
         is_rootfs = 1;
-    } else if (!lstat(INPUT, &source) && S_ISREG(source.st_mode)) {
-        src = INPUT;
-    } else if (!lstat(CARD "/" INPUT, &source) && S_ISREG(source.st_mode)) {
-        snprintf(inpath, sizeof inpath, "%s/%s", CARD, INPUT);
-        src = inpath;
     } else {
-        return stop("No rootfs or update.zip");
+        src = find_ota(&source);
+        if (!src) return stop("No rootfs or update.zip");
     }
     if (is_rootfs) {
         frame("SD rootfs", "Checking image", "Calculating SHA256", "Keep card inserted", "");
@@ -547,16 +415,8 @@ int main(int argc, char **argv) {
     reason = card_status(&source);
     if (reason) return stop(reason);
     if (wait_action() != ACT_PLAY) return 0;
-    struct stat last;
-    if (lstat(src, &last) || source.st_dev != last.st_dev || source.st_ino != last.st_ino ||
-        source.st_size != last.st_size || source.st_mtime != last.st_mtime || source.st_ctime != last.st_ctime)
-        return stop("Package changed");
-    reason = card_status(&source);
+    reason = stage_ota(src, &source, target.main_os);
     if (reason) return stop(reason);
-    char dest[96];
-    snprintf(dest, sizeof dest, CARD "/" PRODUCT "_update_v%d.zip", target.main_os);
-    if (rename(src, dest)) return stop("Cannot move ZIP");
-    sync();
     frame("ZIP staged", "Open System Settings", "System Update", "Local Update", "Play: return");
     wait_action();
     return 0;

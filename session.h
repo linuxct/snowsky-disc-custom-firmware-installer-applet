@@ -11,6 +11,7 @@
 #define STATE_DIR "/usr/data"
 #endif
 #define APP_FOLDER "disc-custom-firmware-installer"
+#define REQUEST_PATH_BYTES 160
 #define RECOVERY_IMG "recovery-rootfs.squashfs"
 #define RETRY_IMG "RETRY.SQUASHFS"
 #define BACKUP CARD "/recovery-backup.mtd"
@@ -32,6 +33,12 @@ const char *prepare_install(const char *source, const struct image *payload,
                             const struct image *recovery);
 const char *reinstall_recovery(const struct image *recovery);
 const char *restore_recovery(void);
+#ifdef SDCR_BUILD
+/* Both authenticate installed Recovery against the app's pinned package.
+ * Only boot_sdcr changes the selector. The caller handles reboot on success. */
+const char *check_sdcr(uint64_t size, const char *sha);
+const char *boot_sdcr(uint64_t size, const char *sha);
+#endif
 enum install_state install_state(void);
 const char *cancel_install(void);
 /* Only available for a pending post-erase install with a pinned snapshot. */

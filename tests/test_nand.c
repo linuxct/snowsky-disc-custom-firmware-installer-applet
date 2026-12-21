@@ -66,7 +66,7 @@ enum fault {
 static struct disk {
     unsigned char bad[MAX_BLOCKS], data[7][B];
     unsigned erases[7], programs[7], logical_reads, flushes;
-    int raw_open, view_open, direct, cached;
+    int raw_open, view_open, direct, cached, writable;
     unsigned char first_page[4096];
     struct mtd_ecc_stats ecc;
 } root, ota;
@@ -84,6 +84,9 @@ static void reset(void) {
     assert(!root.raw_open && !ota.raw_open && !root.view_open);
     memset(&root, 0, sizeof root);
     memset(&ota, 0, sizeof ota);
+#ifdef SDCR_BUILD
+    memcpy(ota.data[0], "ota:kernel ", 11);
+#endif
     fault = OK;
     affected = 1;
     table = TABLE;
@@ -114,8 +117,11 @@ static int sim_open(const char *path, int flags) {
     assert(sscanf(path, "/dev/mtd%u", &i) == 1 && (i == 2 || i == 4 || i == 5));
     if (i == 2) ++main_opens;
     if (probe || (i == 2 && !root.view_open)) assert((flags & O_ACCMODE) == O_RDONLY);
+#ifndef SDCR_BUILD
     else assert((flags & O_ACCMODE) == O_RDWR);
+#endif
     struct disk *d = i == 5 ? &ota : &root;
+    d->writable = (flags & O_ACCMODE) == O_RDWR;
     assert(!d->raw_open);
     return d->raw_open = i;
 }
@@ -171,7 +177,7 @@ static int sim_ioctl(int fd, unsigned long op, void *arg) {
         struct erase_info_user *e = arg;
         unsigned b = e->start / B;
         assert(!probe && e->length == B && e->start % B == 0 && b < 7 && !d->bad[b]);
-        assert(fd != 5 || b == 0);
+        assert(d->writable && (fd != 5 || b == 0));
         if (fd == 2) check_erase_record();
         ++d->erases[b];
         if (b == affected && fault == ERASE_ERROR) return -1;
@@ -187,7 +193,7 @@ static ssize_t sim_pwrite(int fd, const void *buf, size_t len, off_t pos) {
     struct disk *d = fd == 5 ? &ota : &root;
     unsigned b = pos / B;
     assert(!probe && fd == d->raw_open && b < 7 && pos % B == 0 && !d->bad[b]);
-    assert(fd == 5 ? (len == 2048 && !b) : len == B);
+    assert(d->writable && (fd == 5 ? (len == 2048 && !b) : len == B));
     assert(++d->programs[b] <= d->erases[b]);
     if (b == affected && (fault == SHORT_PROGRAM || fault == SHORT_ONCE)) {
         len /= 2;
@@ -213,7 +219,7 @@ static ssize_t sim_pread(int fd, void *buf, size_t len, off_t pos) {
             if (fault == LOGICAL_SWAP) ++b;
             if (fault == LOGICAL_SHORT) return 0;
             if (fault == LOGICAL_ECC) ++root.ecc.failed;
-            if (fault == MAP_CHANGED) root.bad[MAX_BLOCKS - 1] = 1;
+            if (fault == MAP_CHANGED) root.bad[fd == 14 ? 199 : MAX_BLOCKS - 1] = 1;
         }
         /* Independent boot mapping, not the writer's map. */
         for (unsigned p = 0; p <= b && p < 7; ++p) b += root.bad[p];
@@ -643,6 +649,12 @@ static void test_reinstall(const char *path, const struct image *payload) {
     assert(!memcmp(root.data[2], input + B, B) && root.erases[2] == 1);
     assert(install_state() == READY && !memcmp(ota.data[0], "ota:kernel2", 11));
     assert(!clear_request());
+#ifdef SDCR_BUILD
+    memcpy(ota.data[0], "ota:kernel ", 11);
+    const unsigned expected_erases = 2;
+#else
+    const unsigned expected_erases = 1;
+#endif
 
     /* A previous installer may have saved modified bytes as a partition
      * dump. Never replace that file or let it become a restore source. */
@@ -650,7 +662,7 @@ static void test_reinstall(const char *path, const struct image *payload) {
     int fd = open(BACKUP, O_RDWR | O_CREAT | O_EXCL, 0600);
     assert(fd >= 0 && write(fd, "old", 3) == 3 && !ftruncate(fd, 25 * MIB));
     assert(!prepare_install(path, payload, payload) && install_state() == READY);
-    assert(root.erases[2] == 1 && ota.erases[0] == 1);
+    assert(root.erases[2] == 1 && ota.erases[0] == expected_erases);
     assert(restore_recovery() && install_state() == READY);
     assert(!close(fd));
     fd = open(BACKUP, O_RDONLY);
@@ -903,6 +915,10 @@ static void test_flash_logs(const char *path, const struct image *payload) {
     assert(!prepare_install(path, payload, payload));
     assert(root.programs[1] == 2 && !root.programs[0]);
     assert(!unlink(BACKUP));
+#ifdef SDCR_BUILD
+    assert(reinstall_recovery(payload) && install_state() == READY);
+    assert(!cancel_install());
+#endif
     assert(!reinstall_recovery(payload));
     FILE *app = fopen(CARD "/disc-install.log", "r");
     char line[512];
@@ -955,6 +971,85 @@ static void test_flash_logs(const char *path, const struct image *payload) {
     mounts = 0;
 }
 
+#ifdef SDCR_BUILD
+static void test_sdcr_boot(const struct image *payload) {
+    reset();
+    root.bad[0] = 1;
+    for (unsigned i = 0; i < 3; ++i) assert(!image_read_block(payload, i, root.data[i + 1]));
+    char sha[65];
+    sha_text(payload->sha, sha);
+    assert(!rename(CARD, "removed"));
+    cmdline = "root=/dev/mtdblock_bbt_ro4";
+    assert(check_sdcr(payload->size, sha) && boot_sdcr(payload->size, sha));
+    cmdline = "root=/dev/mtdblock_bbt_ro2";
+    assert(!device_lock(0));
+    assert(check_sdcr(payload->size, sha) && boot_sdcr(payload->size, sha));
+    device_unlock();
+    assert(!root.logical_reads && !ota.erases[0]);
+    assert(!check_sdcr(payload->size, sha));
+    assert(root.direct && root.logical_reads == 3 && !root.writable && !ota.writable);
+    root.data[3][16] ^= 1;
+    assert(boot_sdcr(payload->size, sha));
+    root.data[3][16] ^= 1;
+    assert(check_sdcr(payload->size - 1, sha) && boot_sdcr(payload->size + 1, sha));
+    assert(check_sdcr(payload->size, expected) && boot_sdcr(payload->size, expected));
+    assert(boot_sdcr(0, sha) && boot_sdcr(UINT64_MAX, sha));
+    const enum fault errors[] = {FAILED_READ, LOGICAL_ECC, LOGICAL_DAMAGE, LOGICAL_SHORT,
+                                 SHORT_READ, DIRECT_UNAVAILABLE, MOUNTED, MAP_CHANGED};
+    for (unsigned i = 0; i < sizeof errors / sizeof *errors; ++i) {
+        fault = errors[i];
+        assert(boot_sdcr(payload->size, sha));
+    }
+    fault = OK;
+    ota.bad[0] = 1;
+    assert(boot_sdcr(payload->size, sha));
+    ota.bad[0] = 0;
+    battery = "40\n";
+    assert(!check_sdcr(payload->size, sha) && boot_sdcr(payload->size, sha));
+    assert(!ota.erases[0] && !memcmp(ota.data[0], "ota:kernel ", 11));
+    battery = "78\n";
+    ota.data[0][10] = 0;
+    assert(!boot_sdcr(payload->size, sha));
+    assert(!memcmp(ota.data[0], "ota:kernel2", 11) && ota.programs[0] == 1);
+    assert(!main_opens && !root.writable && install_state() == NO_REQUEST);
+    assert(!root.erases[1] && !root.erases[2] && !root.erases[3]);
+    memcpy(ota.data[0], "ota:kernel ", 11);
+    affected = 0;
+    fault = CORRUPT_PROGRAM;
+    assert(boot_sdcr(payload->size, sha) && ota.programs[0] == 2);
+    assert(!rename("removed", CARD));
+}
+
+static void test_sdcr_guards(const char *path, const struct image *payload) {
+    /* Use a valid stock backup so restore can fail only at the guard. */
+    reset();
+    assert(!check_stock(BACKUP));
+    char sha[65];
+    sha_text(payload->sha, sha);
+    for (unsigned i = 0; i < 3; ++i) assert(!image_read_block(payload, i, root.data[i]));
+    struct request req;
+    assert(!make_request(&req, path, payload));
+    const enum install_state states[] = {READY, CHECKING, RUNNING, INVALID_REQUEST, NO_REQUEST};
+    for (unsigned i = 0; i < sizeof states / sizeof *states; ++i) {
+        if (states[i] == NO_REQUEST) memcpy(ota.data[0], "ota:kernel2", 11);
+        else if (states[i] == INVALID_REQUEST) {
+            int fd = open(REQUEST, O_WRONLY | O_CREAT | O_EXCL, 0600);
+            assert(fd >= 0 && !close(fd));
+        } else {
+            req.state = states[i];
+            assert(!publish_request(&req));
+        }
+        assert(check_sdcr(payload->size, sha) && boot_sdcr(payload->size, sha));
+        assert(reinstall_recovery(payload) && prepare_install(path, payload, payload));
+        assert(restore_recovery() && install_state() == states[i]);
+        assert(!root.logical_reads && !root.erases[0] && !ota.erases[0]);
+        assert(!clear_request());
+    }
+    memcpy(ota.data[0], "ota:kernelX", 11);
+    assert(boot_sdcr(payload->size, sha) && !ota.erases[0]);
+}
+#endif
+
 static void test_transaction(void) {
     char dir[] = "/tmp/disc-session-XXXXXX";
     assert(mkdtemp(dir) && !chdir(dir) && !mkdir(CARD, 0700) && !mkdir(STATE_DIR, 0700));
@@ -969,6 +1064,9 @@ static void test_transaction(void) {
     assert(!open_main_image(&payload, path));
     sha_text(img.sha, expected);
     test_checksums(path, &payload);
+#ifdef SDCR_BUILD
+    test_sdcr_boot(&payload);
+#endif
     test_flash_logs(path, &payload);
     test_main_restore(path, &payload);
     test_old_running(path, &payload);
@@ -1054,6 +1152,12 @@ static void test_transaction(void) {
     assert(cancel_install() && !memcmp(ota.data[0], "ota:kernel2", 11));
     assert(!ftruncate(record, 8) && !close(record));
     assert(install_state() == INVALID_REQUEST && install_main(NULL, card_present));
+#ifdef SDCR_BUILD
+    assert(restore_recovery() && install_state() == INVALID_REQUEST);
+    assert(!clear_request());
+    test_sdcr_guards(path, &payload);
+    reset();
+#endif
     assert(!truncate(BACKUP, 25 * MIB) && !restore_recovery());
     assert(install_state() == NO_REQUEST && !memcmp(root.data[0], input, B));
     reset();

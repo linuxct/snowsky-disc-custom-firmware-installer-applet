@@ -123,7 +123,9 @@ void nand_close(struct nand *n) {
     free(n);
 }
 
-static const char *open_target(struct nand **out, enum partition part, int probe, FILE *log) {
+enum access_mode { NAND_WRITE, NAND_READ, NAND_PROBE };
+
+static const char *open_target(struct nand **out, enum partition part, enum access_mode mode, FILE *log) {
     *out = NULL;
     if ((unsigned)part >= sizeof targets / sizeof targets[0]) return "Invalid NAND target";
     const struct target *t = &targets[part];
@@ -135,7 +137,7 @@ static const char *open_target(struct nand **out, enum partition part, int probe
     *n = (struct nand){.raw = -1, .view = -1, .part = part, .total = total, .log = log};
     char path[64];
     const char *err = "Boot view busy or unavailable";
-    if (!probe && part != PART_OTA) {
+    if (mode != NAND_PROBE && part != PART_OTA) {
         snprintf(path, sizeof path, "/dev/mtdblock_bbt_ro%u", t->index);
         /* The 4.4 blktrans ioctl returns success for BLKFLSBUF without
          * invalidating cached pages. Raw mtd writes do not update them.
@@ -151,7 +153,7 @@ static const char *open_target(struct nand **out, enum partition part, int probe
         if (ioctl(n->view, BLKFLSBUF, 0)) goto fail;
     }
     snprintf(path, sizeof path, "/dev/mtd%u", t->index);
-    n->raw = open(path, (probe ? O_RDONLY : O_RDWR) | O_CLOEXEC | O_NOFOLLOW);
+    n->raw = open(path, (mode == NAND_WRITE ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NOFOLLOW);
     err = "Wrong or inaccessible NAND device";
     if (n->raw < 0 || !raw_matches(n->raw, t)) goto fail;
     struct mtd_ecc_stats stats;
@@ -167,8 +169,14 @@ fail:
 }
 
 const char *nand_open(struct nand **out, enum partition part, FILE *log) {
-    return open_target(out, part, 0, log);
+    return open_target(out, part, NAND_WRITE, log);
 }
+
+#ifdef SDCR_BUILD
+const char *nand_open_readonly(struct nand **out, enum partition part) {
+    return open_target(out, part, NAND_READ, NULL);
+}
+#endif
 
 const char *nand_fits(struct nand *n, uint64_t size) {
     if (n->part == PART_OTA || !size) return "Invalid NAND image target or size";
@@ -178,7 +186,7 @@ const char *nand_fits(struct nand *n, uint64_t size) {
 
 const char *nand_preflight_main(uint64_t size) {
     struct nand *n;
-    const char *err = open_target(&n, PART_MAIN, 1, NULL);
+    const char *err = open_target(&n, PART_MAIN, NAND_PROBE, NULL);
     if (err) return err;
     err = nand_fits(n, size);
     nand_close(n);
@@ -452,6 +460,18 @@ const char *nand_flash(struct nand *n, const struct image *img,
     }
     return err;
 }
+
+#ifdef SDCR_BUILD
+const char *nand_require_main(struct nand *ota) {
+    if (ota->part != PART_OTA) return "Not an OTA flag partition";
+    const char *err = scan_map(ota, 0);
+    if (!err) err = checked_read(ota, ota->raw, 0, readback, PAGE_BYTES, "selector", NULL);
+    if (err) return err;
+    if (memcmp(readback, "ota:kernel", 10) || (readback[10] != ' ' && readback[10] != 0))
+        return "Not set to boot MainOS";
+    return scan_map(ota, 0);
+}
+#endif
 
 const char *nand_flag(struct nand *n, int recovery) {
     if (n->part != PART_OTA) return "Not an OTA flag partition";
