@@ -57,46 +57,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 scripts/release_sdcr_installer.py
-          cd .build/sdcr-release
-          sha256sum -c disc-custom-firmware-installer-sdcr.zip.sha256
-          cat sdcr-build-info.txt
-
-      - name: Build the minimal installer with the original SDK
-        run: |
-          git clone --depth 1 https://github.com/linuxct/snowsky-disc-sdk.git ../snowsky-disc-sdk
-          make -j"$(nproc)"
           cd .build
-          unzip -t disc-custom-firmware-installer.zip
-          # Verify the packaged recovery image matches what we built.
-          unzip -p disc-custom-firmware-installer.zip disc-custom-firmware-installer/recovery-rootfs.squashfs > "$RUNNER_TEMP/packed-recovery.squashfs"
-          cmp "$RUNNER_TEMP/packed-recovery.squashfs" ../recovery/recovery-rootfs.squashfs
-          # Verify the app executable is a little-endian MIPS32R2 binary.
-          unzip -p disc-custom-firmware-installer.zip disc-custom-firmware-installer/disc-custom-firmware-installer > "$RUNNER_TEMP/app"
-          readelf -h "$RUNNER_TEMP/app" | grep -F 'little endian'
-          readelf -h "$RUNNER_TEMP/app" | grep -F 'nan2008, o32, mips32r2'
-          readelf -l "$RUNNER_TEMP/app" | grep -F '/lib/ld-linux-mipsn8.so.1'
-          sha256sum disc-custom-firmware-installer.zip > disc-custom-firmware-installer.zip.sha256
+          sha256sum -c disc-custom-firmware-installer.zip.sha256
+          cat sdcr-build-info.txt
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: disc-custom-firmware-installer
           if-no-files-found: error
           include-hidden-files: true
+          compression-level: 0
           path: |
             .build/disc-custom-firmware-installer.zip
             .build/disc-custom-firmware-installer.zip.sha256
-            .build/build-info.txt
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: disc-custom-firmware-installer-sdcr
-          if-no-files-found: error
-          include-hidden-files: true
-          compression-level: 0
-          path: |
-            .build/sdcr-release/disc-custom-firmware-installer-sdcr.zip
-            .build/sdcr-release/disc-custom-firmware-installer-sdcr.zip.sha256
-            .build/sdcr-release/sdcr-build-info.txt
+            .build/sdcr-build-info.txt
 
   release:
     # Run on a version tag, or when a manual run selects the publish toggle.
@@ -112,28 +86,25 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: disc-custom-firmware-installer
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: disc-custom-firmware-installer-sdcr
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
         run: |
           sha256sum -c disc-custom-firmware-installer.zip.sha256
-          sha256sum -c disc-custom-firmware-installer-sdcr.zip.sha256
           sdcr=$(sed -n 's/^SDCR_REF=//p' sdcr-build-info.txt)
           [[ $sdcr =~ ^(v[0-9]+\.[0-9]+\.[0-9]+|[0-9a-f]{40})$ ]]
-          # Pull the recovery version + firmware tag the build was made against.
-          RECOVERY_VERSION="$(grep '^RECOVERY_VERSION=' build-info.txt | cut -d= -f2)"
-          FIRMWARE_TAG="$(grep '^FIRMWARE_TAG=' build-info.txt | cut -d= -f2)"
-          RECOVERY_SHA="$(grep '^RECOVERY_SHA256=' build-info.txt | cut -d= -f2)"
+          RECOVERY_VERSION=$(sed -n 's/^RECOVERY_VERSION=//p' sdcr-build-info.txt)
+          FIRMWARE_TAG=$(sed -n 's/^FIRMWARE_TAG=//p' sdcr-build-info.txt)
+          RECOVERY_SHA=$(sed -n 's/^STOCK_RECOVERY_SHA256=//p' sdcr-build-info.txt)
+          [[ $RECOVERY_VERSION =~ ^[0-9]+$ && $FIRMWARE_TAG =~ ^[0-9]+\.[0-9]{2}$ && $RECOVERY_SHA =~ ^[0-9a-f]{64}$ ]]
           # Determine the release tag. On a tag push, GITHUB_REF_NAME is the tag.
           # On a manual run with the toggle, use the provided release_version and
           # create the tag at the current commit so the release is verifiable.
           if [ "$GITHUB_REF_TYPE" = "tag" ]; then
             TAG="$GITHUB_REF_NAME"
           else
-            TAG="${{ inputs.release_version }}"
+            TAG="$RELEASE_VERSION"
             if [ -z "$TAG" ]; then
               echo "::error::release_version input is required when publishing from a manual run"
               exit 1
@@ -149,16 +120,13 @@ jobs:
           # and the stock recovery version it was built against.
           TITLE="Disc CFW Installer $TAG (based on recovery v$RECOVERY_VERSION, firmware $FIRMWARE_TAG)"
           {
-            printf 'Custom firmware installer applet %s.\n\n' "$TAG"
-            printf 'Choose **one** ZIP. Both use the same applet folder.\n\n'
-            printf -- '- `disc-custom-firmware-installer-sdcr.zip` — SDCR `%s`. Experimental: the two-boot handoff has not been verified on hardware. See `sdcr-build-info.txt` for the exact build.\n' "$sdcr"
-            printf -- '- `disc-custom-firmware-installer.zip` — minimal recovery, built against the following stock OTA:\n\n'
+            printf 'Extract `disc-custom-firmware-installer.zip` to the SD card root, replacing the whole applet folder.\n\n'
+            printf 'Choose **Install firmware** to install MainOS through SDCR, or **Install SDCR** to replace Recovery only.\n\n'
+            printf -- '- Snowsky Disc Custom Recovery: `%s`\n' "$sdcr"
             printf -- '- Stock recovery version: **v%s**\n' "$RECOVERY_VERSION"
             printf -- '- Source firmware release: **%s** (linuxct/snowsky-disc-firmware-archive)\n' "$FIRMWARE_TAG"
-            printf -- '- Stock recovery SHA-256: `%s`\n\n' "$RECOVERY_SHA"
-            printf 'The applet installs a plain (non-encrypted) custom MainOS rootfs from an SD card via a custom recovery that replaces FiiO%s recovery hook. No FiiO signature mechanism is bypassed; MainOS is never written live.\n' "'"
+            printf -- '- Stock recovery SHA-256: `%s`\n' "$RECOVERY_SHA"
           } > release-notes.md
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
             --verify-tag --title "$TITLE" --notes-file release-notes.md \
-            disc-custom-firmware-installer.zip disc-custom-firmware-installer.zip.sha256 \
-            disc-custom-firmware-installer-sdcr.zip disc-custom-firmware-installer-sdcr.zip.sha256 sdcr-build-info.txt
+            disc-custom-firmware-installer.zip disc-custom-firmware-installer.zip.sha256 sdcr-build-info.txt

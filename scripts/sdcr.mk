@@ -1,5 +1,4 @@
-# Local builds and CI share a single resolver. The minimal installer never
-# runs it. Only the inner make receives the result of this invocation.
+# Resolve SDCR once per invocation. Only the inner make receives the revision.
 .PHONY: sdcr sdcr-test
 sdcr sdcr-test &:
 	python3 scripts/release_sdcr_installer.py --local $(if $(filter sdcr-test,$(MAKECMDGOALS)),sdcr-test,sdcr)

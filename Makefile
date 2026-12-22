@@ -27,7 +27,7 @@ HOSTCC ?= cc
 HOSTFLAGS := -std=gnu11 -D_FILE_OFFSET_BITS=64 -Os -Wall -Wextra -Werror
 
 .PHONY: all clean test
-all: .build/$(NAME).zip .build/build-info.txt
+all: .build/$(NAME).zip
 
 .build $(APP):
 	mkdir -p $@
@@ -81,14 +81,7 @@ test: .build/test_image .build/test_nand .build/test_power
 	.build/test_nand
 	.build/test_power
 
-$(APP)/%: assets/% | $(APP)
-	cp $< $@
-
-.build/$(NAME).zip: $(APP)/$(NAME) $(APP)/$(RECOVERY) $(APP)/app.json $(APP)/icon.png | .build
-	rm -f $@
-	cd card && zip -q ../$@ $(NAME)/{app.json,$(NAME),$(RECOVERY),icon.png}
-
-# Keep the release ZIP independent until the SDCR handoff is hardware-tested.
+.build/$(NAME).zip: sdcr
 include scripts/sdcr.mk
 
 clean:

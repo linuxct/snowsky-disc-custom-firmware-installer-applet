@@ -55,6 +55,7 @@ package-applet: $(ZIP)
 	set -eo pipefail; for image in $(APP_IMAGES); do \
 		unzip -p $(ZIP) $(NAME)/$$image | cmp - $(APP_ASSETS)/$$image; \
 	done
+	readelf -h $(CARD_APP)/$(NAME) | grep -F 'little endian'
 	readelf -h $(CARD_APP)/$(NAME) | grep -F 'nan2008, o32, mips32r2'
 	readelf -l $(CARD_APP)/$(NAME) | grep -F '/lib/ld-linux-mipsn8.so.1'
 	cd $(OUT) && sha256sum $(NAME).zip | tee $(NAME).zip.sha256

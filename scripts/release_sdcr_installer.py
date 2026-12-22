@@ -20,7 +20,7 @@ PATCH = 'custom-spl-patch.bin'
 INFO = 'build-info.txt'
 ASSETS = (*IMAGES, PATCH, INFO, 'SHA256SUMS')
 APP = 'disc-custom-firmware-installer'
-OUTPUT = Path('.build/sdcr-release')
+OUTPUT = Path('.build')
 
 
 def digest(path):
@@ -142,15 +142,14 @@ def package(work, revision, tag, github, local):
         if digest(out / 'card' / APP / name) != hashes[name]:
             raise ValueError(f'Installer did not package the selected {name}')
 
-    dest = Path('.build/sdcr') if local else OUTPUT
-    dest.mkdir(parents=True, exist_ok=True)
-    if local:
+    if local == 'sdcr-test':
+        previews = OUTPUT / 'sdcr'
+        previews.mkdir(exist_ok=True)
         for frame in out.glob('*.ppm'):
-            frame.replace(dest / frame.name)
-    archive = dest / (f'{APP}.zip' if local else f'{APP}-sdcr.zip')
-    (out / f'{APP}.zip').replace(archive)
-    archive.with_suffix('.zip.sha256').write_text(f'{digest(archive)}  {archive.name}\n')
-    (dest / 'sdcr-build-info.txt').write_text(
+            frame.replace(previews / frame.name)
+    for name in (f'{APP}.zip', f'{APP}.zip.sha256'):
+        (out / name).replace(OUTPUT / name)
+    (OUTPUT / 'sdcr-build-info.txt').write_text(
         f'SDCR_REF={tag or revision}\nSDCR_ROOTFS_SHA256={hashes[IMAGE]}\n' + (assets / INFO).read_text())
 
 
@@ -164,8 +163,8 @@ if __name__ == '__main__':
         raise SystemExit
     release, revision = resolve_source()
     tag = release['tag_name'] if release else None
-    Path('.build').mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir='.build') as tmp:
+    OUTPUT.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=OUTPUT) as tmp:
         work = Path(tmp).resolve()
         github = download(release, work) if release else None
         package(work, revision, tag, github, args.local)
