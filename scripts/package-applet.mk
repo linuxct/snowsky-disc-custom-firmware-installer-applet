@@ -79,6 +79,9 @@ $(OUT)/test_applet: $(TESTS)/test_applet.c $(APP_DEPS)
 # release, SPL, USB and hardware-model suites belong to the upstream CI.
 ifeq ($(SDCR_RELEASE),)
 check-applet: recovery-ui-test
+ifeq ($(BUILD_RESCUE),1)
+check-applet: rescue-kit
+endif
 endif
 check-applet: package-applet $(OUT)/test_nand $(OUT)/test_handoff_writer $(OUT)/test_handoff_reader \
               $(R)/sample.squashfs $(R)/sample-recovery.squashfs $(OUT)/test_applet $(R)/test_fb.so

@@ -5,7 +5,7 @@
 
 Install custom firmware or [Snowsky Disc Custom Recovery (SDCR)](https://github.com/linuxct/snowsky-disc-custom-recovery) on the SNOWSKY DISC from an SD card.
 
-[Download the installer](https://github.com/linuxct/snowsky-disc-custom-firmware-installer-applet/releases/latest/download/disc-custom-firmware-installer.zip) · [Installation stopped?](#if-installation-stops) · [Recovery only](#recovery-only)
+[Download the installer](https://github.com/linuxct/snowsky-disc-custom-firmware-installer-applet/releases/latest/download/disc-custom-firmware-installer.zip) · [Installation stopped?](#if-installation-stops) · [Emergency rescue](#emergency-rescue)
 
 > **Install firmware** replaces Recovery, then MainOS. A verified image can still fail to boot. There is no automatic rollback after a completed install.
 
@@ -53,6 +53,10 @@ Keep each pair together, for example `backup/MainOS/2026-12-22T09-54-00Z.squashf
 
 In SDCR, use **Retry**, **Choose image** or **Restore**. **Boot MainOS** is available only before any erase attempt. Wait for **Safe to remove SD** before changing cards.
 
+## Emergency rescue
+
+Keep `sdcr-rescue.zip` and `sdcr-rescue.zip.sha256` from the [same release](https://github.com/linuxct/snowsky-disc-custom-firmware-installer-applet/releases/latest) on your computer. If the player won't boot, follow the [USB rescue instructions](https://github.com/linuxct/snowsky-disc-custom-recovery#emergency-rescue) for Windows, macOS or Linux. This restores the original bootloader and Recovery, not MainOS.
+
 ## Reporting a problem
 
 Attach both logs from the card root, including failed attempts:
@@ -79,6 +83,8 @@ make
 The installer is `.build/disc-custom-firmware-installer.zip`. Local builds and CI use the latest stable SDCR release. If there is none, they build the latest commit on SDCR’s `main` against the latest stable OTA. A failed lookup or verification stops the build. See `SOURCE_COMMIT` in `sdcr-build-info.txt` beside the ZIP.
 
 `make sdcr-test` also runs the handoff and display tests (requires Bubblewrap and `qemu-mipsel-static`).
+
+`python3 scripts/release_sdcr_installer.py` runs those tests and stages both ZIPs for release. When building SDCR from source and the OTA omits the bootloader, set `SPL_STOCK` to the absolute path of the verified factory boot image.
 
 Optional: `bash scripts/build-dropbear-rootfs.sh stock-2.73.squashfs custom.squashfs` adds the DiscSSH startup hook to a stock MainOS image.
 

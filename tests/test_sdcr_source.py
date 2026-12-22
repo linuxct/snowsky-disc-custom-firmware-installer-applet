@@ -2,8 +2,9 @@
 from pathlib import Path
 import tempfile
 import unittest
+from zipfile import ZipFile
 from scripts.release_sdcr_installer import (
-    IMAGE, INFO, KERNEL, PATCH, REPO, STOCK_KERNEL, digest, resolve_source, verify_assets,
+    IMAGE, INFO, KERNEL, PATCH, REPO, RESCUE, STOCK_KERNEL, digest, resolve_source, verify_assets,
 )
 
 
@@ -89,6 +90,37 @@ class RecoveryPair(unittest.TestCase):
                 self.metadata()
                 with self.assertRaises(ValueError):
                     verify_assets(self.directory, self.revision)
+
+    def test_release_rescue_must_match_the_build_even_with_a_valid_checksum(self):
+        boot = self.directory / 'stock-boot.bin'
+        boot.write_bytes(b'factory')
+        root = self.directory / 'stock-recovery.squashfs'
+        root.write_bytes(b'original recovery')
+        archive = self.directory / RESCUE
+        checksum = self.directory / (RESCUE + '.sha256')
+        for revision, ota, image in [('b', 'a', boot), ('c', 'a', boot), ('b', 'd', boot), ('b', 'a', root)]:
+            with self.subTest(revision=revision, ota=ota, image=image.name):
+                github = self.metadata(OTA_SHA256='a' * 64, STOCK_SPL_SHA256=digest(boot),
+                                       STOCK_RECOVERY_SHA256=digest(root))
+                with ZipFile(archive, 'w') as kit:
+                    kit.writestr('sources.txt', f'SDCR: https://github.com/{REPO}/tree/{revision * 40}\n'
+                                                f'OTA SHA-256: {ota * 64}\n')
+                    kit.write(self.directory / STOCK_KERNEL, STOCK_KERNEL)
+                    kit.write(root, root.name)
+                    kit.write(image, boot.name)
+                checksum.write_text(f'{digest(archive)}  {RESCUE}\n')
+                for file in (archive, checksum):
+                    github[file.name] = 'sha256:' + digest(file)
+                if (revision, ota, image) == ('b', 'a', boot):
+                    _, hashes = verify_assets(self.directory, self.revision, github, rescue=True)
+                    self.assertEqual(hashes[RESCUE], digest(archive))
+                    checksum.write_text(f'{"e" * 64}  {RESCUE}\n')
+                    with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
+                        verify_assets(self.directory, self.revision, rescue=True)
+                else:
+                    reason = 'Wrong rescue image' if image == root else 'does not match SDCR revision and OTA'
+                    with self.assertRaisesRegex(ValueError, reason):
+                        verify_assets(self.directory, self.revision, github, rescue=True)
 
     def test_invalid_stock_backup_pin_is_rejected(self):
         self.metadata(STOCK_RECOVERY_SIZE=25 << 20)
