@@ -20,12 +20,12 @@ static void load_block_file(const char *path, unsigned char *buf) {
 
 static void check_snapshot(void) {
     unsigned char sha[SHA_LEN];
-    char hex[65], path[SNAPSHOT_PATH_SIZE];
+    char hex[65], path[BACKUP_PATH];
     assert(!hash_block(sample, sizeof sample, sha));
     sha_text(sha, hex);
-    snprintf(path, sizeof path, MAIN_BACKUPS "/%s.squashfs", hex);
+    assert(!backup_find(BACKUP_MAIN, ".squashfs", hex, path));
     struct image backup;
-    assert(!image_open(&backup, path, sizeof sample));
+    assert(!backup_open(&backup, BACKUP_MAIN, path));
     assert(backup.size == sizeof sample && !memcmp(backup.sha, sha, SHA_LEN));
     assert(!close(backup.fd));
 }
@@ -56,7 +56,7 @@ int main(int argc, char **argv) {
     if (plain || changed) {
         assert(err && recovery && !erases && !probes && !copies && !digests);
         assert(!memcmp(installed, sample, sizeof sample));
-        assert(access(MAIN_BACKUPS, F_OK) < 0 && errno == ENOENT);
+        assert(access(CARD "/backup/MainOS", F_OK) < 0 && errno == ENOENT);
         if (changed) {
             assert(!strcmp(err, "Image changed on SD") && install_state() == CHECKING);
             /* Putting the right bytes back must not re-arm automatic install. */

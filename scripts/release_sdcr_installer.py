@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Package the installer with one verified SDCR release or build unpublished SDCR."""
+import argparse
 from hashlib import file_digest
 import json
 import os
@@ -28,19 +29,28 @@ def api(path):
     return json.loads(subprocess.check_output(['gh', 'api', f'repos/{path}']))
 
 
-def latest_release():
-    # A 404 can mean a missing repository or insufficient permissions. Only
-    # a successful list with no stable releases permits a source build.
-    stable = subprocess.check_output([
-        'gh', 'api', '--paginate', f'repos/{REPO}/releases?per_page=100',
-        '--jq', '.[] | select(.draft == false and .prerelease == false) | .id',
-    ])
-    if not stable.strip():
-        return None
-    release = api(f'{REPO}/releases/latest')
-    if release['draft'] or release['prerelease'] or not re.fullmatch(r'v\d+\.\d+\.\d+', release['tag_name']):
-        raise ValueError('Expected a stable SDCR version tag')
-    return release
+def resolve_source(fetch=api):
+    # A failed lookup isn't evidence of an empty release list. Consult main
+    # only after every page has been checked for a published stable release.
+    page = 1
+    release = None
+    while True:
+        entries = fetch(f'{REPO}/releases?per_page=100&page={page}')
+        if not isinstance(entries, list):
+            raise ValueError('Invalid SDCR release list')
+        if any(not entry['draft'] and not entry['prerelease'] for entry in entries):
+            release = fetch(f'{REPO}/releases/latest')
+            if release['draft'] or release['prerelease'] or not re.fullmatch(r'v\d+\.\d+\.\d+', release['tag_name']):
+                raise ValueError('Expected a stable SDCR version tag')
+            break
+        if len(entries) < 100:
+            break
+        page += 1
+    ref = 'refs/tags/' + release['tag_name'] if release else 'main'
+    revision = fetch(f'{REPO}/commits/{ref}')['sha']
+    if not re.fullmatch('[0-9a-f]{40}', revision):
+        raise ValueError('Invalid SDCR commit')
+    return release, revision
 
 
 def verify_assets(directory, revision, github=None):
@@ -76,47 +86,54 @@ def download(release, directory):
     return wanted
 
 
-def package(work, revision, tag, github):
+def package(work, revision, tag, github, local):
     src = Path(f'.build/sdcr-{revision}')
+    # A new staging area prevents old ZIP contents or mtimes winning when
+    # the selected release changes, even when switching back from main.
     out = work / 'applet'
-    make = ['make', f'-j{min(os.cpu_count() or 1, 8)}', 'sdcr-test', f'SDCR_REV={revision}', f'OUT={out}']
+    target = '_sdcr-package' if local == 'sdcr' else '_sdcr-check'
+    make = ['make', f'-j{min(os.cpu_count() or 1, 8)}', target, f'SDCR_REV={revision}', f'OUT={out}']
     if tag:
         print(f'Using SDCR {tag} ({revision})', flush=True)
         assets = work
-        info, image_sha = verify_assets(assets, revision, github)
+        _, image_sha = verify_assets(assets, revision, github)
         make.append(f'SDCR_IMAGE={assets / IMAGE}')
     else:
         print(f'No stable SDCR release; building {revision}', flush=True)
         assets = src / '.build/dist'
         ota_file = work / 'ota.json'
         ota_file.write_text(json.dumps(api(f'{ARCHIVE}/releases/latest')))
-        make.extend(['SDCR_RELEASE=1', f'OTA_RELEASE_JSON={ota_file}', f'GITHUB_SHA={revision}'])
+        make.extend(['SDCR_IMAGE=', f'OTA_RELEASE_JSON={ota_file}', f'GITHUB_SHA={revision}'])
 
     env = os.environ.copy()
-    env.pop('GH_TOKEN', None)
-    env.pop('GITHUB_TOKEN', None)
+    for name in ('GH_TOKEN', 'GITHUB_TOKEN', 'MAKEFLAGS', 'MFLAGS', 'MAKEOVERRIDES'):
+        env.pop(name, None)
     subprocess.run(make, env=env, check=True)
     if not tag:
-        info, image_sha = verify_assets(assets, revision)
+        _, image_sha = verify_assets(assets, revision)
     if digest(out / 'card' / APP / IMAGE) != image_sha:
         raise ValueError('Installer did not package the selected SDCR')
 
-    archive = OUTPUT / f'{APP}-sdcr.zip'
+    dest = Path('.build/sdcr') if local else OUTPUT
+    dest.mkdir(parents=True, exist_ok=True)
+    if local:
+        for frame in out.glob('*.ppm'):
+            frame.replace(dest / frame.name)
+    archive = dest / (f'{APP}.zip' if local else f'{APP}-sdcr.zip')
     (out / f'{APP}.zip').replace(archive)
     archive.with_suffix('.zip.sha256').write_text(f'{digest(archive)}  {archive.name}\n')
-    (OUTPUT / 'sdcr-build-info.txt').write_text(
+    (dest / 'sdcr-build-info.txt').write_text(
         f'SDCR_REF={tag or revision}\nSDCR_ROOTFS_SHA256={image_sha}\n' + (assets / INFO).read_text())
 
 
 if __name__ == '__main__':
-    release = latest_release()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--local', choices=('sdcr', 'sdcr-test'))
+    args = parser.parse_args()
+    release, revision = resolve_source()
     tag = release['tag_name'] if release else None
-    ref = f'refs/tags/{tag}' if tag else 'main'
-    revision = api(f'{REPO}/commits/{ref}')['sha']
-    if not re.fullmatch('[0-9a-f]{40}', revision):
-        raise ValueError('Invalid SDCR commit')
-    OUTPUT.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=OUTPUT) as tmp:
+    Path('.build').mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir='.build') as tmp:
         work = Path(tmp).resolve()
         github = download(release, work) if release else None
-        package(work, revision, tag, github)
+        package(work, revision, tag, github, args.local)

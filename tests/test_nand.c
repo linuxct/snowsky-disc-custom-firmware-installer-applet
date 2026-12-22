@@ -607,6 +607,30 @@ static void test_backup_publication(void) {
     legacy_fat = 0;
 }
 
+static void verify_stock_copy(void) {
+#ifdef SDCR_BUILD
+    struct image saved;
+    assert(access(BACKUP, F_OK) && errno == ENOENT && stock_backup_available());
+    assert(!open_saved_stock(&saved) && !close(saved.fd));
+#else
+    assert(!check_stock(BACKUP));
+#endif
+}
+
+#ifdef SDCR_BUILD
+static void remove_stock_copy(int keep_legacy) {
+    char relative[BACKUP_PATH], file[sizeof CARD + BACKUP_PATH], sidecar[sizeof file + 12];
+    assert(!find_stock(relative));
+    snprintf(file, sizeof file, CARD "/%s", relative);
+    snprintf(sidecar, sizeof sidecar, "%s.sha256.txt", file);
+    assert(!unlink(sidecar) && !stock_backup_available());
+    assert(restore_recovery());
+    if (keep_legacy) assert(!rename(file, BACKUP) && stock_backup_available());
+    else assert(!unlink(file));
+    assert(!rmdir(CARD "/backup/Recovery") && !rmdir(CARD "/backup"));
+}
+#endif
+
 static void test_existing_backup(const char *path, const struct image *payload) {
     /* Even an unusable backup is the user's file. With stock still installed
      * it must neither block installation nor be silently replaced. */
@@ -626,6 +650,9 @@ static void test_existing_backup(const char *path, const struct image *payload) 
     assert(!truncate(BACKUP, STOCK_SIZE) && restore_recovery());
     assert(install_state() == READY && !memcmp(ota.data[0], "ota:kernel2", 11));
     assert(!unlink(BACKUP) && !clear_request());
+#ifdef SDCR_BUILD
+    remove_stock_copy(0);
+#endif
 }
 
 static void test_reinstall(const char *path, const struct image *payload) {
@@ -886,7 +913,8 @@ static void test_recovery_only(const struct image *payload) {
     memcpy(root.data[0], input, B);
     memcpy(root.data[1], input + B, B);
     memcpy(root.data[2], input + 2 * B, 17);
-    assert(!reinstall_recovery(payload) && !check_stock(BACKUP));
+    assert(!reinstall_recovery(payload));
+    verify_stock_copy();
 #ifdef SDCR_BUILD
     assert(!ota.writable && !memcmp(ota.data[0], "ota:backup ", 11));
     assert(!restore_recovery() && !ota.erases[0] && !ota.programs[0]);
@@ -894,9 +922,14 @@ static void test_recovery_only(const struct image *payload) {
 #endif
     root.data[0][0] ^= 1;
     fault = LOGICAL_DAMAGE;
-    assert(reinstall_recovery(payload) && !check_stock(BACKUP));
+    assert(reinstall_recovery(payload));
+    verify_stock_copy();
     assert(!main_opens && !ota.erases[0] && install_state() == NO_REQUEST);
+#ifdef SDCR_BUILD
+    remove_stock_copy(0);
+#else
     assert(!unlink(BACKUP));
+#endif
 }
 
 static void test_checksums(const char *path, const struct image *payload) {
@@ -923,7 +956,7 @@ static void test_checksums(const char *path, const struct image *payload) {
 
 static void test_flash_logs(const char *path, const struct image *payload) {
     reset();
-    /* Bypass the backup probe so the injected ECC fault occurs on readback. */
+    /* A legacy file must survive the injected readback fault. */
     int fd = open(BACKUP, O_WRONLY | O_CREAT | O_EXCL, 0600);
     assert(fd >= 0 && !close(fd));
     root.bad[0] = 1;
@@ -1040,7 +1073,7 @@ static void test_sdcr_boot(const struct image *payload) {
 static void test_sdcr_guards(const char *path, const struct image *payload) {
     /* Use a valid stock backup so restore can fail only at the guard. */
     reset();
-    assert(!check_stock(BACKUP));
+    verify_stock_copy();
     char sha[65];
     sha_text(payload->sha, sha);
     for (unsigned i = 0; i < 3; ++i) assert(!image_read_block(payload, i, root.data[i]));
@@ -1133,7 +1166,8 @@ static void test_transaction(void) {
     fault = OK;
 
     assert(!prepare_install(path, &payload, &payload));
-    assert(!check_stock(BACKUP) && install_state() == READY);
+    verify_stock_copy();
+    assert(install_state() == READY);
     assert(!memcmp(ota.data[0], "ota:kernel2", 11));
     assert(install_main(NULL, missing_card) && install_state() == CHECKING);
     assert(install_main(NULL, card_present) && !mounts);
@@ -1169,7 +1203,8 @@ static void test_transaction(void) {
     reset();
     fault = LOGICAL_DAMAGE;
     assert(prepare_install(path, &payload, &payload) && !ota.erases[0]);
-    assert(install_state() == NO_REQUEST && !check_stock(BACKUP));
+    assert(install_state() == NO_REQUEST);
+    verify_stock_copy();
     fault = OK;
     assert(!prepare_install(path, &payload, &payload));
     int record = open(REQUEST, O_WRONLY);
@@ -1183,6 +1218,7 @@ static void test_transaction(void) {
     assert(!clear_request());
     test_sdcr_guards(path, &payload);
     reset();
+    remove_stock_copy(1);
 #endif
     assert(!truncate(BACKUP, 25 * MIB) && !restore_recovery());
     assert(install_state() == NO_REQUEST && !memcmp(root.data[0], input, B));

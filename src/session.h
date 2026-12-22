@@ -34,6 +34,7 @@ const char *prepare_install(const char *source, const struct image *payload,
 const char *reinstall_recovery(const struct image *recovery);
 const char *restore_recovery(void);
 #ifdef SDCR_BUILD
+int stock_backup_available(void);
 /* Both authenticate installed Recovery against the app's pinned package.
  * Only boot_sdcr changes the selector. The caller handles reboot on success. */
 const char *check_sdcr(uint64_t size, const char *sha);

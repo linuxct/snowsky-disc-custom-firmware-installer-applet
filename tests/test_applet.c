@@ -155,8 +155,9 @@ int main(void) {
     assert(!unlink("MainOS.squashfs"));
     drive("pdp" "pup"); /* Agree to SDCR, then cancel the single image. */
     assert(flashes == 2 && installs == 1 && reboots == 1);
+    assert(!stock_backup_available());
     int fd = open(BACKUP, O_WRONLY | O_CREAT | O_EXCL, 0600);
-    assert(fd >= 0 && !close(fd));
+    assert(fd >= 0 && !close(fd) && stock_backup_available());
     drive("dddDp8dp" "pup");
     assert(restores == 1 && reboots == 1);
     assert(!truncate(RECOVERY_IMG, PACKAGED_RECOVERY_SIZE - 1));

@@ -298,8 +298,7 @@ static int run(const struct versions *now) {
             dlog("Installed SDCR: %s", err ? err : "verified");
             recheck = 0;
         }
-        struct stat st;
-        struct home menu = home_page(authenticated, !lstat(BACKUP, &st) && S_ISREG(st.st_mode));
+        struct home menu = home_page(authenticated, stock_backup_available());
         int row = select_page(&menu.page, 0);
         if (row < 0) return 1;
         enum choice action = menu.action[row];

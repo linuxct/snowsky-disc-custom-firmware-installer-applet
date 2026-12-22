@@ -59,7 +59,8 @@ int main(int argc, char **argv) {
         assert(!prepare_install(path, &selected, &recovery));
         assert(!close(selected.fd));
     }
-    assert(!close(recovery.fd) && !check_stock(BACKUP));
+    assert(!close(recovery.fd));
+    verify_stock_copy();
     assert(root.programs[0] == 1 && !memcmp(root.data[0], input, B));
     assert(install_state() == (plain ? NO_REQUEST : READY));
     assert(ota.programs[0] == 1 && !memcmp(ota.data[0], "ota:kernel2", 11));

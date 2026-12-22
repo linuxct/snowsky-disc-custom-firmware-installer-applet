@@ -24,9 +24,15 @@ Tap **VOL+ / VOL−** for one row or hold to scroll. **PLAY** selects once per p
 - **Install firmware** — select **I agree** to allow installation of SDCR. Choose a `.squashfs` from the card root or applet folder, check its SHA-256 and confirm the installation. The applet installs and verifies SDCR, then restarts. SDCR backs up MainOS and installs the chosen image automatically. Leave the card inserted through both reboots.
 - **Install SDCR** — replace Recovery only. MainOS, SPL and the boot selection stay unchanged.
 - **Reboot to recovery** — opens the menu without installing anything. Available only when installed Recovery matches this build of SDCR and no install is pending.
-- **Restore stock** — available with `recovery-backup.mtd` at the card root. Only verified stock v18 is accepted.
+- **Restore stock** — looks in `backup/Recovery/` and also accepts the old `recovery-backup.mtd` at the card root. The applet accepts only verified stock v18.
 
-In SDCR, **Backup** saves MainOS, Recovery, SPL or userdata to the SD card. Userdata includes private files and is not encrypted. **Restore** accepts MainOS backups and the verified original `stock-spl.bin` at the card root. Recovery, userdata and `custom-spl.bin` are backup-only in SDCR.
+In SDCR, **Backup** and **Restore** let you choose MainOS, Recovery, SPL or userdata. Restore opens in that partition’s folder. Select `..` to browse the rest of the card. Older backups still work.
+
+Keep each pair together, for example `backup/MainOS/2026-12-22T09-54-00Z.squashfs` and `2026-12-22T09-54-00Z.squashfs.sha256.txt`. The time is UTC from the player’s clock. A checksum detects corruption, not malicious changes. Only restore trusted backups.
+
+- **Userdata** is unencrypted and contains private files. Restoring it replaces current data. If interrupted, retry with the same backup.
+- **Recovery** can replace itself only when running from RAM. Restoring stock removes SDCR.
+- **SPL** accepts only the recognized stock or custom image. Losing power during an SPL write can prevent boot.
 
 If installation stops in SDCR, use **Retry**, **Choose image** or **Restore**. **Boot MainOS** is available only before any erase attempt. Wait for **Safe to remove SD** before changing cards.
 
@@ -102,9 +108,11 @@ make
 
 The minimal installer ZIP is `.build/disc-custom-firmware-installer.zip`.
 
-For the SDCR build, also install CMake, fakeroot and FontTools. `make sdcr` builds `.build/sdcr/disc-custom-firmware-installer.zip` from the reviewed SDCR source and latest stable OTA. `make sdcr-test` also runs the handoff and display tests (requires Bubblewrap and `qemu-mipsel-static`).
+For SDCR, also install CMake, fakeroot and FontTools, and authenticate `gh`. Local builds and CI use the latest stable SDCR release. If there is none, they build the latest commit on SDCR’s `main` against the latest stable OTA. A failed lookup or verification stops the build. See `SOURCE_COMMIT` in `sdcr-build-info.txt` beside the ZIP.
 
-For a release, run `python3 scripts/release_sdcr_installer.py` with authenticated `gh` and the test dependencies above. It uses the latest stable SDCR without fetching another OTA. Only if no stable release exists does it build SDCR from `main` and the latest stable OTA. A failed download or verification stops the build. The ZIP, checksum and `sdcr-build-info.txt` go in `.build/sdcr-release/`.
+- `make sdcr` builds `.build/sdcr/disc-custom-firmware-installer.zip`.
+- `make sdcr-test` also runs the handoff and display tests (requires Bubblewrap and `qemu-mipsel-static`).
+- `python3 scripts/release_sdcr_installer.py` runs those tests and writes the release package to `.build/sdcr-release/`.
 
 Optional: `bash scripts/build-dropbear-rootfs.sh stock-2.73.squashfs custom.squashfs` adds the DiscSSH startup hook to a stock MainOS image.
 

@@ -1,8 +1,11 @@
-# Local builds use the reviewed UI. Release builds select one immutable
-# revision for the renderer, the handoff tests and Recovery itself.
-SDCR_REV := 7abf91bdc7974ab5404d51dda17f643910e038c7
+# Local builds and CI share a single resolver. The minimal installer never
+# runs it. Only the inner make receives the result of this invocation.
+.PHONY: sdcr sdcr-test
+sdcr sdcr-test &:
+	python3 scripts/release_sdcr_installer.py --local $(if $(filter sdcr-test,$(MAKECMDGOALS)),sdcr-test,sdcr)
+
+ifneq ($(filter _sdcr-package _sdcr-check,$(MAKECMDGOALS)),)
 SDCR := .build/sdcr-$(SDCR_REV)
-OUT := .build/sdcr
 
 $(SDCR)/.source: | .build
 	set -eo pipefail; mkdir -p $(@D); repo=../snowsky-disc-custom-recovery; \
@@ -13,9 +16,10 @@ $(SDCR)/.source: | .build
 	git -C "$$repo" archive $(SDCR_REV) | tar xf - -C $(@D); \
 	git -C "$$repo" show -s --format=%ct $(SDCR_REV) > $@
 
-.PHONY: sdcr sdcr-test
-sdcr sdcr-test: $(SDCR)/.source $(INSTALLER_INPUTS)
+.PHONY: _sdcr-package _sdcr-check
+_sdcr-package _sdcr-check: $(SDCR)/.source $(INSTALLER_INPUTS)
 	+SOURCE_DATE_EPOCH=$$(< $<) $(MAKE) -C $(SDCR) -f Makefile -f $(abspath scripts/package-applet.mk) \
 		CROSS=$(patsubst %gcc,%,$(abspath $(shell command -v $(CC)))) HOSTCC=$(HOSTCC) \
 		APPLET=$(CURDIR) OUT=$(abspath $(OUT)) NAME=$(NAME) APP_SOURCES='$(INSTALLER)' \
-		$(if $(filter sdcr-test,$@),check-applet,package-applet)
+		$(if $(filter _sdcr-check,$@),check-applet,package-applet)
+endif

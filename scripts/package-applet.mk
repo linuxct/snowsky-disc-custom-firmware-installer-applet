@@ -14,7 +14,7 @@ APP_CFLAGS := $(ABI) -DSDCR_BUILD -DHAVE_STDINT_H -I$(OUT) -I$(APPLET)/src -I$(A
 APP_LINK := $(R)/evdev.o $(RLIBS) -pthread -Wl,--gc-sections,-rpath-link,$(LIB) \
             -L$(LIB) -l:libminizip.so.2.5 -l:libcrypto.so.1.1 -lm -ldl
 APP_INPUTS := $(addprefix $(APPLET)/,$(APP_SOURCES)) $(APP_UI)/main.c $(APP_UI)/panel.c \
-              $(APP_UI)/fonts.S recovery/platform.c $(INSPECT)
+              $(APP_UI)/fonts.S recovery/platform.c recovery/backup.c $(INSPECT)
 APP_DEPS := $(APP_INPUTS) $(wildcard $(APPLET)/src/*.h) $(APP_UI)/panel.h $(APP_RULES) \
             $(APPLET)/scripts/sdcr.mk $(APPLET)/Makefile $(OUT)/recovery-id.h $(R)/evdev.o $(RLIBS) \
             $(wildcard recovery/*.h) recovery/recovery.mk recovery/view.c
@@ -50,14 +50,18 @@ package-applet: $(ZIP)
 	readelf -h $(CARD_APP)/$(NAME) | grep -F 'nan2008, o32, mips32r2'
 	readelf -l $(CARD_APP)/$(NAME) | grep -F '/lib/ld-linux-mipsn8.so.1'
 	cd $(OUT) && sha256sum $(NAME).zip | tee $(NAME).zip.sha256
+ifeq ($(SDCR_IMAGE),)
+	$(OTA_PYTHON) release.py "$(STOCK)"
+endif
 
 NAND_DEPS := $(TESTS)/test_nand.c $(addprefix $(APPLET)/src/,session.c nand.c device.c gpio.c squash.c) \
-             $(wildcard $(APPLET)/src/*.h) recovery/boot-flag.h
+             $(wildcard $(APPLET)/src/*.h) recovery/boot-flag.h recovery/backup.h recovery/backup.c
 $(OUT)/test_nand $(OUT)/test_handoff_writer: $(OUT)/%: $(TESTS)/%.c $(NAND_DEPS) $(APP_RULES) | $(OUT)
-	$(HOSTCC) $(RFLAGS) -DSDCR_BUILD $< $(APPLET)/src/gpio.c $(APPLET)/src/squash.c $(HOSTLINK) -o $@
+	$(HOSTCC) -I$(APPLET)/src $(RFLAGS) -DSDCR_BUILD -DCARD='"card"' $< recovery/backup.c \
+		$(APPLET)/src/gpio.c $(APPLET)/src/squash.c $(HOSTLINK) -o $@
 
-$(OUT)/test_handoff_reader: $(TESTS)/test_handoff_reader.c tests/test_actions.c recovery/actions.c $(R)/inputs $(INSPECT) $(APP_RULES) | $(OUT)
-	$(HOSTCC) -I. $(RFLAGS) $(LZOFLAGS) $< $(INSPECT) $(ENG)/squash.c $(HOSTLINK) -o $@
+$(OUT)/test_handoff_reader: $(TESTS)/test_handoff_reader.c tests/test_actions.c recovery/actions.c recovery/backup.c recovery/backup.h $(R)/inputs $(INSPECT) $(APP_RULES) | $(OUT)
+	$(HOSTCC) -I. $(RFLAGS) $(LZOFLAGS) -DCARD='"card"' $< recovery/backup.c $(INSPECT) $(ENG)/squash.c $(HOSTLINK) -o $@
 
 $(OUT)/test_applet: $(TESTS)/test_applet.c $(APP_DEPS)
 	$(CC) $(APP_CFLAGS) -s $< $(filter-out $(APP_UI)/main.c,$(APP_INPUTS)) \
@@ -72,9 +76,7 @@ check-applet: recovery-ui-test
 endif
 check-applet: package-applet $(OUT)/test_nand $(OUT)/test_handoff_writer $(OUT)/test_handoff_reader \
               $(R)/sample.squashfs $(R)/sample-recovery.squashfs $(OUT)/test_applet $(R)/test_fb.so
+	cd $(APPLET) && python3 -m unittest discover -s tests -p test_sdcr_source.py
 	$(OUT)/test_nand
 	bash $(TESTS)/test_handoff.sh $(OUT)/test_handoff_writer $(OUT)/test_handoff_reader $(R)
 	bash $(TESTS)/test_applet.sh $(ZIP) $(R) $(LIB) $(NAME)
-ifeq ($(SDCR_RELEASE),1)
-	$(OTA_PYTHON) release.py "$(STOCK)"
-endif

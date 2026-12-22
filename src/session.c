@@ -12,6 +12,9 @@
 #include "device.h"
 #include "nand.h"
 #include "session.h"
+#ifdef SDCR_BUILD
+#include "backup.h"
+#endif
 
 #define REQUEST STATE_DIR "/.disc-install"
 
@@ -110,12 +113,38 @@ static const char *open_stock(struct image *img, const char *path) {
     return "Not stock recovery 18";
 }
 
+#ifdef SDCR_BUILD
+static const char *find_stock(char relative[BACKUP_PATH]) {
+    return backup_find(BACKUP_RECOVERY, ".mtd", STOCK_SHA, relative);
+}
+
+int stock_backup_available(void) {
+    struct stat st;
+    char relative[BACKUP_PATH];
+    return (!lstat(BACKUP, &st) && S_ISREG(st.st_mode)) || !find_stock(relative);
+}
+
+static const char *open_saved_stock(struct image *img) {
+    char relative[BACKUP_PATH];
+    if (find_stock(relative)) return open_stock(img, BACKUP);
+    const char *err = backup_open(img, BACKUP_RECOVERY, relative);
+    if (err) return err;
+    if (img->size == STOCK_SIZE && stock_digest(img->sha)) return NULL;
+    close(img->fd);
+    return "Not stock recovery 18";
+}
+
+static const char *copy_stock(int fd, void *target) {
+    return nand_backup(target, fd, STOCK_SIZE);
+}
+#else
 static const char *check_stock(const char *path) {
     struct image img;
     const char *err = open_stock(&img, path);
     if (!err) close(img.fd);
     return err;
 }
+#endif
 
 /* The card may acquire a backup while we are reading NAND. Never replace
  * it. Linux 4.4 FAT lacks RENAME_NOREPLACE, so reserve the empty name
@@ -134,6 +163,10 @@ static int publish_backup(const char *tmp, const char *path) {
 }
 
 static const char *preserve_stock(struct nand *target) {
+#ifdef SDCR_BUILD
+    char relative[BACKUP_PATH];
+    if (!find_stock(relative)) return NULL;
+#else
     struct stat st;
     if (!lstat(BACKUP, &st)) {
         FILE *log = installer_log();
@@ -141,6 +174,7 @@ static const char *preserve_stock(struct nand *target) {
         return NULL; /* Validate only on explicit restore. */
     }
     if (errno != ENOENT) return "Cannot check backup";
+#endif
 
     /* Confirmation authorizes replacing a custom recovery, not treating it
      * as a stock backup. Only a successful read can establish a mismatch. */
@@ -156,6 +190,9 @@ static const char *preserve_stock(struct nand *target) {
     }
     if (!stock) return NULL;
 
+#ifdef SDCR_BUILD
+    return backup_save(BACKUP_RECOVERY, ".mtd", STOCK_SIZE, digest, copy_stock, target, NULL);
+#else
     char tmp[] = CARD "/.recovery-backup.XXXXXX";
     int fd = mkstemp(tmp);
     if (fd < 0) return "Cannot create backup";
@@ -169,6 +206,7 @@ static const char *preserve_stock(struct nand *target) {
     }
     if (flush_dir(CARD)) return "Cannot sync card";
     return check_stock(BACKUP);
+#endif
 }
 
 /* A different installed OS gets a different file. Never replace a snapshot
@@ -443,7 +481,11 @@ const char *restore_recovery(void) {
     struct nand *ota = NULL;
     const char *err = device_lock(0);
     if (err) return err;
+#ifdef SDCR_BUILD
+    err = open_saved_stock(&img);
+#else
     err = open_stock(&img, BACKUP);
+#endif
     if (!err) {
 #ifdef SDCR_BUILD
         err = nand_open_readonly(&ota, PART_OTA, installer_log());
