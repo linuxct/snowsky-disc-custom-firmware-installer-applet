@@ -6,6 +6,16 @@ tmp=$(mktemp -d "$out/applet.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir -p "$tmp"/{root/{etc/product_version,lib,usr/lib,dev,sys,proc,tmp},dev,sys/class/gpio,work/sdcard}
 unzip -q "$zip" -d "$tmp/work/sdcard"
+# Model the original pair saved by a previous install, not files from the applet.
+stamp=2026-12-22T09-54-00Z
+mkdir -p "$tmp/work/backup"/{Recovery,RecoveryKernel}
+cp "$5" "$tmp/work/backup/RecoveryKernel/$stamp.bin"
+case "$6" in
+    *.zip) unzip -p "$6" stock-recovery.squashfs > "$tmp/work/backup/Recovery/$stamp.mtd" ;;
+    *) cp "$6" "$tmp/work/backup/Recovery/$stamp.mtd" ;;
+esac
+(cd "$tmp/work/backup/Recovery" && sha256sum "$stamp.mtd" > "$stamp.mtd.sha256.txt")
+(cd "$tmp/work/backup/RecoveryKernel" && sha256sum "$stamp.bin" > "$stamp.bin.sha256.txt")
 # Use the loader and libc from the exact image in the installer ZIP.
 unsquashfs -no-progress -strict-errors -f -d "$tmp/root" \
     "$tmp/work/sdcard/$app/recovery-rootfs.squashfs" lib >/dev/null
@@ -22,7 +32,7 @@ for pin in 45 46 47; do
 done
 truncate -s 1555200 "$tmp/dev/fb0"
 run=(timeout 30 bwrap --die-with-parent --unshare-all --clearenv --ro-bind "$tmp/root" /
-     --ro-bind "$libs" /usr/lib
+     --proc /proc --ro-bind "$libs" /usr/lib
      --bind "$tmp/dev" /dev --bind "$tmp/sys" /sys --bind "$tmp/work" /tmp --chdir /tmp
      --ro-bind "$(command -v qemu-mipsel-static)" /tmp/qemu --ro-bind "$out/test_applet" /tmp/test_applet
      --ro-bind "$build/test_fb.so" /tmp/test_fb.so /tmp/qemu -cpu P5600)

@@ -19,9 +19,12 @@ APP := card/$(NAME)
 
 ENGINE := src/session.c src/device.c src/gpio.c src/nand.c src/squash.c
 ENGINE_HEADERS := src/session.h src/device.h src/gpio.h src/nand.h src/image.h
-SHARED := $(ENGINE) src/ui.c $(SDK)/display.c
-HEADERS := $(ENGINE_HEADERS) src/ui.h $(SDK)/include/display.h
-CFLAGS := $(ABI) -Os -Wall -Wextra -Werror -D_FILE_OFFSET_BITS=64 -ffunction-sections -fdata-sections -Isrc -I.build -I$(SDK)/include
+# The host tests and standalone SDK targets use the same SD card writer as SDCR.
+BACKUP_DIR ?= ../snowsky-disc-custom-recovery/recovery
+BACKUP_INPUTS := $(addprefix $(BACKUP_DIR)/,backup.c backup.h card.h)
+SHARED := $(ENGINE) $(BACKUP_DIR)/backup.c src/ui.c $(SDK)/display.c
+HEADERS := $(ENGINE_HEADERS) $(filter %.h,$(BACKUP_INPUTS)) src/ui.h $(SDK)/include/display.h
+CFLAGS := $(ABI) -Os -Wall -Wextra -Werror -D_FILE_OFFSET_BITS=64 -ffunction-sections -fdata-sections -Isrc -I.build -I$(SDK)/include -I$(BACKUP_DIR)
 LDLIBS := -Wl,--gc-sections,-rpath-link,$(LIB) -L$(LIB) -l:libcrypto.so.1.1
 HOSTCC ?= cc
 HOSTFLAGS := -std=gnu11 -D_FILE_OFFSET_BITS=64 -Os -Wall -Wextra -Werror
@@ -70,16 +73,21 @@ $(APP)/$(RECOVERY): recovery/$(RECOVERY) | $(APP)
 .build/test_image: tests/test_image.c src/squash.c src/image.h Makefile | .build
 	$(HOSTCC) $(HOSTFLAGS) $< -lcrypto -o $@
 
-.build/test_nand: tests/test_nand.c $(ENGINE) $(ENGINE_HEADERS) Makefile | .build
-	$(HOSTCC) $(HOSTFLAGS) $< src/gpio.c src/squash.c -lcrypto -o $@
+.build/test_nand: tests/test_nand.c $(ENGINE) $(ENGINE_HEADERS) $(BACKUP_INPUTS) Makefile | .build
+	$(HOSTCC) $(HOSTFLAGS) -Isrc -I$(BACKUP_DIR) -DCARD='"card"' $< $(BACKUP_DIR)/backup.c src/gpio.c src/squash.c -lcrypto -o $@
 
 .build/test_power: tests/test_power.c tests/power_lines.h src/device.c src/gpio.c src/device.h src/gpio.h src/session.h Makefile | .build
 	$(HOSTCC) $(HOSTFLAGS) $< -o $@
 
+ifeq ($(wildcard $(BACKUP_DIR)/backup.c)$(filter command%,$(origin BACKUP_DIR)),)
+test:
+	+$(MAKE) _sdcr-host-test SDCR_REV=$$(python3 -c 'from scripts.release_sdcr_installer import resolve_source; print(resolve_source()[1])')
+else
 test: .build/test_image .build/test_nand .build/test_power
 	.build/test_image
 	.build/test_nand
 	.build/test_power
+endif
 
 .build/$(NAME).zip: sdcr
 include scripts/sdcr.mk

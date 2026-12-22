@@ -49,9 +49,6 @@ jobs:
           tar xzf mips-gcc720-glibc229.tar.gz
           echo "$PWD/mips-gcc720-glibc229/bin" >> "$GITHUB_PATH"
 
-      - name: Run installer safety tests
-        run: make test
-
       - name: Supply the factory boot image for source-built rescue kits
         if: github.repository == 'linuxct/snowsky-disc-custom-firmware-installer-applet' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
         env:
@@ -64,7 +61,7 @@ jobs:
             echo "SPL_STOCK=$RUNNER_TEMP/stock-boot.bin" >> "$GITHUB_ENV"
           fi
 
-      - name: Package the latest stable SDCR or build it if none is published
+      - name: Run installer safety tests and package with the selected SDCR
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

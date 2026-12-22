@@ -598,18 +598,13 @@ static void package_fixture(const struct image *recovery) {
     package_size = recovery->size;
     sha_text(recovery->sha, package_sha);
     kernel_file(RECOVERY_KERNEL_IMG, CUSTOM_BYTE, kernel_sha);
-    kernel_file(STOCK_KERNEL_IMG, 0, stock_kernel_sha);
+    unsigned char hash[SHA_LEN];
+    memset(output, 0, sizeof output);
+    assert(!hash_block(output, sizeof output, hash));
+    sha_text(hash, stock_kernel_sha);
 }
 #endif
 
-static int legacy_fat;
-static int card_renameat2(int from, const char *src, int to, const char *dst, unsigned flags) {
-    if (legacy_fat) {
-        errno = EINVAL;
-        return -1;
-    }
-    return renameat2(from, src, to, dst, flags);
-}
 static const char *boot_error;
 static unsigned boot_probes;
 static const char *probe_installed(void) {
@@ -619,9 +614,7 @@ static const char *probe_installed(void) {
 }
 
 #define image_check_written_main probe_installed
-#define renameat2 card_renameat2
 #include "../src/session.c"
-#undef renameat2
 #undef image_check_written_main
 
 static int in_session;
@@ -641,37 +634,38 @@ static const char *missing_card(void) {
     return "missing";
 }
 
-static void test_backup_publication(void) {
-    /* Another backup appeared after the initial lookup. Neither a native
-     * no-replace rename nor the older FAT path may clobber it. */
-    const char *tmp = CARD "/pending";
-    for (int fat = 0; fat <= 1; ++fat) {
-        legacy_fat = fat;
-        int fd = open(tmp, O_CREAT | O_EXCL | O_WRONLY, 0600);
-        assert(fd >= 0 && write(fd, "one", 3) == 3 && !close(fd));
-        assert(!publish_backup(tmp, BACKUP) && access(tmp, F_OK));
-        fd = open(tmp, O_CREAT | O_EXCL | O_WRONLY, 0600);
-        assert(fd >= 0 && write(fd, "two", 3) == 3 && !close(fd));
-        assert(publish_backup(tmp, BACKUP) && errno == EEXIST);
-        char content[3];
-        fd = open(BACKUP, O_RDONLY);
-        assert(fd >= 0 && read(fd, content, 3) == 3 && !close(fd));
-        assert(!memcmp(content, "one", 3) && !unlink(tmp) && !unlink(BACKUP));
-    }
-    legacy_fat = 0;
+#define SAVED_PATH (sizeof CARD + BACKUP_PATH)
+
+#ifdef SDCR_BUILD
+static void kernel_backup_path(char file[SAVED_PATH]) {
+    char relative[BACKUP_PATH];
+    assert(!backup_find(BACKUP_RECOVERY_KERNEL, ".bin", STOCK_KERNEL_SHA, relative));
+    assert(!strncmp(relative, "backup/RecoveryKernel/", strlen("backup/RecoveryKernel/")));
+    snprintf(file, SAVED_PATH, CARD "/%s", relative);
 }
 
+static void test_kernel_backup_failure(const char *path, const struct image *payload) {
+    reset();
+    /* The filesystem is not stock, but its kernel is. A failed kernel
+     * backup must stop both install flows before either partition changes. */
+    assert(!symlink("../data", CARD "/backup"));
+    assert(reinstall_recovery(payload) && !unlink(CARD "/backup"));
+    fault = OUTPUT_FULL;
+    assert(prepare_install(path, payload, payload) && reinstall_recovery(payload));
+    assert(!root.erases[0] && !kernel.erases[0] && !ota.erases[0] && install_state() == NO_REQUEST);
+    assert(!rmdir(CARD "/backup/RecoveryKernel") && !rmdir(CARD "/backup"));
+}
+#endif
+
 static void verify_stock_copy(void) {
-#ifdef SDCR_BUILD
     struct image saved;
     assert(access(BACKUP, F_OK) && errno == ENOENT && stock_backup_available());
     assert(!open_saved_stock(&saved) && !close(saved.fd));
-#else
-    assert(!check_stock(BACKUP));
+#ifdef SDCR_BUILD
+    assert(!open_kernel(&saved, 1) && !close(saved.fd));
 #endif
 }
 
-#ifdef SDCR_BUILD
 static void remove_stock_copy(int keep_legacy) {
     char relative[BACKUP_PATH], file[sizeof CARD + BACKUP_PATH], sidecar[sizeof file + 12];
     assert(!find_stock(relative));
@@ -681,9 +675,8 @@ static void remove_stock_copy(int keep_legacy) {
     assert(restore_recovery());
     if (keep_legacy) assert(!rename(file, BACKUP) && stock_backup_available());
     else assert(!unlink(file));
-    assert(!rmdir(CARD "/backup/Recovery") && !rmdir(CARD "/backup"));
+    assert(!rmdir(CARD "/backup/Recovery"));
 }
-#endif
 
 static void test_existing_backup(const char *path, const struct image *payload) {
     /* Even an unusable backup is the user's file. With stock still installed
@@ -701,12 +694,13 @@ static void test_existing_backup(const char *path, const struct image *payload) 
     char content[4];
     assert(fd >= 0 && read(fd, content, sizeof content) == 3 && !close(fd));
     assert(!memcmp(content, "bad", 3));
-    assert(!truncate(BACKUP, STOCK_SIZE) && restore_recovery());
+    assert(!rename(BACKUP, "old"));
+    verify_stock_copy();
+    remove_stock_copy(0);
+    assert(!rename("old", BACKUP) && !truncate(BACKUP, STOCK_SIZE));
+    assert(!stock_backup_available() && restore_recovery());
     assert(install_state() == READY && !memcmp(ota.data[0], "ota:kernel2", 11));
     assert(!unlink(BACKUP) && !clear_request());
-#ifdef SDCR_BUILD
-    remove_stock_copy(0);
-#endif
 }
 
 static void test_reinstall(const char *path, const struct image *payload) {
@@ -774,8 +768,8 @@ static void test_main_restore(const char *path, const struct image *payload) {
     assert(install_main(&restore, card_present) && install_state() == READY);
     assert(!main_backup_sha(restore.sha));
 
-    /* A read mismatch, low space or an existing corrupted file must stop
-     * before any erase, leaving the original available for cancellation. */
+    /* A read mismatch, low space or an unsafe folder must stop before
+     * any erase, leaving the original available for cancellation. */
     fault = LOGICAL_DAMAGE;
     assert(install_main(NULL, card_present) && install_state() == CHECKING);
     fault = OUTPUT_FULL;
@@ -791,13 +785,12 @@ static void test_main_restore(const char *path, const struct image *payload) {
     for (unsigned i = 0; i < 3; ++i) memcpy(root.data[phys[i]], previous[i], B);
     hash_ctx *hash = hash_begin();
     assert(hash && !hash_update(hash, previous, sizeof previous) && !hash_end(hash, req.backup_sha));
-    char file[SNAPSHOT_PATH_SIZE];
-    snapshot_path(&req, file);
-    int fd = open(file, O_EXCL | O_CREAT | O_WRONLY, 0600);
-    assert(fd >= 0 && write(fd, "old", 3) == 3 && !close(fd));
+    char hex[65], relative[BACKUP_PATH], file[SAVED_PATH], sidecar[SAVED_PATH + sizeof BACKUP_SUFFIX];
+    sha_text(req.backup_sha, hex);
+    assert(!rename(CARD "/backup/MainOS", CARD "/saved"));
+    assert(!symlink("../saved", CARD "/backup/MainOS"));
     assert(install_main(&retry, card_present) && !root.erases[1] && !ota.erases[0]);
-    struct stat st;
-    assert(!stat(file, &st) && st.st_size == 3 && !unlink(file));
+    assert(!unlink(CARD "/backup/MainOS") && !rename(CARD "/saved", CARD "/backup/MainOS"));
     assert(!cancel_install());
 
     /* A partial install followed by a reboot must restore exactly the
@@ -807,13 +800,17 @@ static void test_main_restore(const char *path, const struct image *payload) {
     assert(!make_request(&req, path, payload) && !publish_request(&req));
     affected = 4;
     fault = SHORT_PROGRAM;
-    legacy_fat = 1;
     assert(install_main(NULL, card_present));
-    legacy_fat = 0;
     assert(root.programs[1] == 1 && root.programs[4] == 3 && !root.erases[5]);
     assert(read_request(&req) == RUNNING && req.backup_size == sizeof previous);
     assert(main_backup_sha(restore.sha) && cancel_install());
+    assert(!backup_find(BACKUP_MAIN, ".squashfs", hex, relative));
+    snprintf(file, sizeof file, CARD "/%s", relative);
+    snprintf(sidecar, sizeof sidecar, "%s" BACKUP_SUFFIX, file);
+    struct stat st;
     assert(!stat(file, &st) && st.st_size == sizeof previous);
+    assert(!rename(sidecar, "checksum") && install_main(&restore, card_present));
+    assert(root.erases[1] == 1 && !rename("checksum", sidecar));
     assert(install_main(NULL, card_present) && ota.erases[0] == flags);
     restore.sha[0] ^= 1;
     assert(install_main(&restore, card_present) && root.erases[1] == 1);
@@ -821,7 +818,7 @@ static void test_main_restore(const char *path, const struct image *payload) {
     assert(install_main(&restore, missing_card));
     assert(!rename(file, CARD "/held") && install_main(&restore, card_present));
     assert(!rename(CARD "/held", file));
-    fd = open(file, O_RDWR);
+    int fd = open(file, O_RDWR);
     assert(fd >= 0 && pwrite(fd, "!", 1, B) == 1);
     assert(install_main(&restore, card_present) && root.erases[1] == 1);
     assert(pwrite(fd, previous[1], 1, B) == 1 && !close(fd));
@@ -848,7 +845,7 @@ static void test_main_restore(const char *path, const struct image *payload) {
     assert(install_main(&restore, card_present) && !memcmp(ota.data[0], "ota:kernel ", 11));
     for (unsigned i = 0; i < 3; ++i) assert(!memcmp(root.data[phys[i]], previous[i], B));
     assert(!root.erases[0] && !root.erases[2] && !root.erases[3] && !root.erases[5]);
-    assert(!unlink(file));
+    assert(!unlink(file) && !unlink(sidecar));
     mounts = 0;
 }
 
@@ -983,11 +980,7 @@ static void test_recovery_only(const struct image *payload) {
     assert(reinstall_recovery(payload));
     verify_stock_copy();
     assert(!main_opens && !ota.erases[0] && install_state() == NO_REQUEST);
-#ifdef SDCR_BUILD
     remove_stock_copy(0);
-#else
-    assert(!unlink(BACKUP));
-#endif
 }
 
 static void test_checksums(const char *path, const struct image *payload) {
@@ -1014,6 +1007,9 @@ static void test_checksums(const char *path, const struct image *payload) {
 
 static void test_flash_logs(const char *path, const struct image *payload) {
     reset();
+#ifdef SDCR_BUILD
+    kernel.data[1][49] = 1; /* Unknown kernel, not an original to save. */
+#endif
     /* A legacy file must survive the injected readback fault. */
     int fd = open(BACKUP, O_WRONLY | O_CREAT | O_EXCL, 0600);
     assert(fd >= 0 && !close(fd));
@@ -1043,6 +1039,7 @@ static void test_flash_logs(const char *path, const struct image *payload) {
         ++count;
     }
     assert(ecc && count == 2 && !fclose(app));
+    assert(access(CARD "/backup", F_OK) && errno == ENOENT);
 
     struct request req;
     assert(!make_request(&req, path, payload) && !publish_request(&req));
@@ -1188,16 +1185,30 @@ static void test_sdcr_pair(const char *path, const struct image *payload) {
     assert(reinstall_recovery(&img)); /* Stock root with the branded kernel is not an install. */
     assert(!rename(RECOVERY_KERNEL_IMG, CARD "/" RECOVERY_KERNEL_IMG));
     assert(prepare_install(path, payload, payload)); /* No root-level fallback. */
-    assert(!link(STOCK_KERNEL_IMG, RECOVERY_KERNEL_IMG));
+    char file[SAVED_PATH], sidecar[SAVED_PATH + sizeof BACKUP_SUFFIX];
+    kernel_backup_path(file);
+    snprintf(sidecar, sizeof sidecar, "%s" BACKUP_SUFFIX, file);
+    assert(!link(file, RECOVERY_KERNEL_IMG));
     assert(reinstall_recovery(payload)); /* Same length, wrong role. */
     assert(!unlink(RECOVERY_KERNEL_IMG));
     int fd = open(RECOVERY_KERNEL_IMG, O_CREAT | O_EXCL | O_WRONLY, 0600);
     assert(fd >= 0 && !ftruncate(fd, PACKAGED_KERNEL_SIZE - 1) && !close(fd));
     assert(prepare_install(path, payload, payload));
     assert(!rename(CARD "/" RECOVERY_KERNEL_IMG, RECOVERY_KERNEL_IMG));
-    assert(!rename(STOCK_KERNEL_IMG, "held") && !link(RECOVERY_KERNEL_IMG, STOCK_KERNEL_IMG));
-    assert(restore_recovery());
-    assert(!rename("held", STOCK_KERNEL_IMG));
+    /* No fallback to a stock image left over in an older applet folder. */
+    assert(!rename(file, "stock-recovery-kernel.bin"));
+    assert(!stock_backup_available() && restore_recovery());
+    assert(!link(RECOVERY_KERNEL_IMG, file));
+    assert(!stock_backup_available() && restore_recovery());
+    /* A matching sidecar for the wrong image is not a stock identity. */
+    assert(!rename(sidecar, "saved-sha"));
+    fd = open(sidecar, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    assert(fd >= 0 && dprintf(fd, "%s  %s\n", kernel_sha, strrchr(file, '/') + 1) > 0 && !close(fd));
+    assert(!stock_backup_available() && restore_recovery());
+    assert(!unlink(sidecar) && !rename("saved-sha", sidecar));
+    assert(!unlink(file) && !rename("stock-recovery-kernel.bin", file));
+    assert(!rename(sidecar, "held") && !stock_backup_available() && restore_recovery());
+    assert(!rename("held", sidecar) && stock_backup_available());
     assert(!root.erases[0] && !kernel.erases[0] && !ota.erases[0] && install_state() == NO_REQUEST);
 
     struct nand *n;
@@ -1274,6 +1285,7 @@ static void test_transaction(void) {
 #ifdef SDCR_BUILD
     package_fixture(&payload);
     test_sdcr_boot(&payload);
+    test_kernel_backup_failure(path, &payload);
 #endif
     test_flash_logs(path, &payload);
     test_main_restore(path, &payload);
@@ -1298,7 +1310,6 @@ static void test_transaction(void) {
     assert(device_lock(1));
     assert(!device_lock(0) && device_lock(0));
     device_unlock();
-    test_backup_publication();
     test_existing_backup(path, &payload);
 
     reset();
@@ -1368,8 +1379,8 @@ static void test_transaction(void) {
     test_sdcr_guards(path, &payload);
     test_sdcr_pair(path, &payload);
     reset();
-    remove_stock_copy(1);
 #endif
+    remove_stock_copy(1);
     assert(!truncate(BACKUP, 25 * MIB) && !restore_recovery());
     assert(install_state() == NO_REQUEST && !memcmp(root.data[0], input, B));
     reset();
@@ -1386,19 +1397,25 @@ static void test_transaction(void) {
     test_return_boundary(path, &payload);
     test_recovery_only(&payload);
 #ifdef SDCR_BUILD
-    assert(!unlink(RECOVERY_KERNEL_IMG) && !unlink(STOCK_KERNEL_IMG));
+    char file[SAVED_PATH], sidecar[SAVED_PATH + sizeof BACKUP_SUFFIX];
+    kernel_backup_path(file);
+    snprintf(sidecar, sizeof sidecar, "%s" BACKUP_SUFFIX, file);
+    assert(!unlink(RECOVERY_KERNEL_IMG) && !unlink(file) && !unlink(sidecar));
+    assert(!rmdir(CARD "/backup/RecoveryKernel")); /* Reinstalls never made a duplicate. */
 #endif
     assert(!close(fd) && !close(payload.fd));
     assert(!unlink(path) && !unlink("lock") && !unlink(CARD "/disc-install.log"));
-    DIR *backups = opendir(MAIN_BACKUPS);
+    DIR *backups = opendir(CARD "/backup/MainOS");
     assert(backups);
     struct dirent *entry;
     while ((entry = readdir(backups))) {
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
-        assert(strlen(entry->d_name) == 64 + strlen(".squashfs"));
+        assert(backup_timestamp(entry->d_name));
+        assert(!strcmp(entry->d_name + 20, ".squashfs") ||
+               !strcmp(entry->d_name + 20, ".squashfs" BACKUP_SUFFIX));
         assert(!unlinkat(dirfd(backups), entry->d_name, 0));
     }
-    assert(!closedir(backups) && !rmdir(MAIN_BACKUPS));
+    assert(!closedir(backups) && !rmdir(CARD "/backup/MainOS") && !rmdir(CARD "/backup"));
     assert(!rmdir(CARD) && !rmdir(STATE_DIR) && !chdir("/") && !rmdir(dir));
 }
 

@@ -16,10 +16,11 @@ ARCHIVE = 'linuxct/snowsky-disc-firmware-archive'
 IMAGE = 'recovery-rootfs.squashfs'
 KERNEL = 'recovery-kernel.bin'
 STOCK_KERNEL = 'stock-recovery-kernel.bin'
-IMAGES = (IMAGE, KERNEL, STOCK_KERNEL)
+IMAGES = (IMAGE, KERNEL)
 PATCH = 'custom-spl-patch.bin'
 INFO = 'build-info.txt'
-ASSETS = (*IMAGES, PATCH, INFO, 'SHA256SUMS')
+# The stock kernel is a build-time identity and part of PC rescue, not a player payload.
+ASSETS = (*IMAGES, STOCK_KERNEL, PATCH, INFO, 'SHA256SUMS')
 RESCUE = 'sdcr-rescue.zip'
 RESCUE_FILES = (RESCUE, RESCUE + '.sha256')
 APP = 'disc-custom-firmware-installer'
@@ -83,7 +84,7 @@ def verify_assets(directory, revision, github=None, *, rescue=False):
         for name, sha in hashes.items():
             if github[name] != 'sha256:' + sha:
                 raise ValueError(f'GitHub digest mismatch: {name}')
-    expected = {f'{hashes[name]}  {name}' for name in (*IMAGES, PATCH, INFO)}
+    expected = {f'{hashes[name]}  {name}' for name in ASSETS if name != 'SHA256SUMS'}
     if sorted((directory / 'SHA256SUMS').read_text().splitlines()) != sorted(expected):
         raise ValueError('SDCR SHA256SUMS mismatch')
     lines = (directory / INFO).read_text().splitlines()
@@ -146,7 +147,7 @@ def package(work, revision, tag, github, local):
     if tag:
         print(f'Using SDCR {tag} ({revision})', flush=True)
         assets = work
-        _, hashes = verify_assets(assets, revision, github, rescue=not local)
+        _, hashes = verify_assets(assets, revision, github, rescue=local != 'sdcr')
         make.append(f'SDCR_RELEASE={assets}')
     else:
         print(f'No stable SDCR release; building {revision}', flush=True)
@@ -193,6 +194,6 @@ if __name__ == '__main__':
     OUTPUT.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=OUTPUT) as tmp:
         work = Path(tmp).resolve()
-        names = ASSETS if args.local else ASSETS + RESCUE_FILES
+        names = ASSETS if args.local == 'sdcr' else ASSETS + RESCUE_FILES
         github = download(release, work, names) if release else None
         package(work, revision, tag, github, args.local)

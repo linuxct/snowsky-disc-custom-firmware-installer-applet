@@ -12,7 +12,7 @@ Install custom firmware or [Snowsky Disc Custom Recovery (SDCR)](https://github.
 ## Before you start
 
 - **Player:** stock NAND layout, battery above 40% or USB power connected.
-- **SD card:** leave 128 MiB free for the previous MainOS, plus 16 MiB for a stock recovery backup.
+- **SD card:** leave 128 MiB free for the previous MainOS, plus 24 MiB for the original Recovery kernel and filesystem.
 - **MainOS:** a trusted, unencrypted LZO SquashFS 4.0 image for your kernel, up to 120 MiB.
 
 ## Install the applet
@@ -33,20 +33,20 @@ Tap **VOL+ / VOL−** for one row or hold to scroll. **PLAY** selects once per p
 
 - **Install SDCR** — replace the Recovery filesystem and kernel only. MainOS, SPL and the boot selection stay unchanged.
 - **Reboot to recovery** — opens the menu without installing anything. Available only when installed Recovery matches this build of SDCR and no install is pending.
-- **Restore stock** — restores a matching stock filesystem from `backup/Recovery/` or the old `recovery-backup.mtd` at the card root, plus the original Recovery kernel from the installer.
+- **Restore stock** — appears only when the card has both a verified original kernel and a matching filesystem. The old `recovery-backup.mtd` at the card root still works for the filesystem.
 
-Keep both `.bin` files in the applet folder. Installation uses `recovery-kernel.bin`. Only **Restore stock** uses `stock-recovery-kernel.bin`, because the SD card backup contains just the filesystem.
+Both install options save recognized FiiO originals before writing Recovery. Existing backups are never overwritten. If you already installed SDCR without a kernel backup, use [emergency rescue](#emergency-rescue) to return to stock.
 
 If a Recovery write stops, stay in MainOS and retry **Install SDCR** or **Restore stock** with the complete package.
 
 ## Backups
 
-In SDCR, **Backup** and **Restore** let you choose MainOS, Recovery, SPL or userdata. Restore opens in that partition’s folder. Select `..` to browse the rest of the card. Older backups still work.
+The applet saves the original kernel in `backup/RecoveryKernel/` and the filesystem in `backup/Recovery/`. SDCR uses `backup/MainOS/`, `backup/Recovery/`, `backup/SPL/` and `backup/userdata/`. **Restore** opens in the selected folder. Select `..` to browse the rest of the card.
 
 Keep each pair together, for example `backup/MainOS/2026-12-22T09-54-00Z.squashfs` and `2026-12-22T09-54-00Z.squashfs.sha256.txt`. The time is UTC from the player’s clock. A checksum detects corruption, not malicious changes. Only restore trusted backups.
 
 - **Userdata** is unencrypted and contains private files. Restoring it replaces current data. If interrupted, retry with the same backup.
-- **Recovery** can replace itself only when running from RAM. Restoring stock removes SDCR.
+- **Recovery** in SDCR restores only the filesystem and requires running from RAM. Use the applet’s **Restore stock** for both parts.
 - **SPL** accepts only the recognized stock or custom image. Losing power during an SPL write can prevent boot.
 
 ## If installation stops

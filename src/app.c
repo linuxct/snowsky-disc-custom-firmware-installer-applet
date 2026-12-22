@@ -188,7 +188,7 @@ static void recovery_frame(int have_backup) {
 static int restore_and_reboot(void) {
     frame("Restoring", "Checking backup", "and restoring", "stock recovery", "Do not power off");
     if (screen_show(1)) return 1;
-    dlog("restore: start -> %s", BACKUP);
+    dlog("restore: checking stock Recovery backup");
     const char *reason = restore_recovery();
     if (reason) { dlog("restore: failed: %s", reason); return stop(reason); }
     dlog("restore: done, rebooting");
@@ -300,8 +300,7 @@ static int confirm_install(const char *rootfs, const struct image *payload,
 static struct image recovery;
 
 static int recovery_menu(void) {
-    struct stat st;
-    int have_backup = !lstat(BACKUP, &st) && S_ISREG(st.st_mode);
+    int have_backup = stock_backup_available();
     recovery_frame(have_backup);
     enum action act = wait_action();
     if (act == ACT_VOL_DOWN && have_backup) return restore_and_reboot();

@@ -14,14 +14,12 @@
 #define REQUEST_PATH_BYTES 160
 #define RECOVERY_IMG "recovery-rootfs.squashfs"
 #define RETRY_IMG "RETRY.SQUASHFS"
-#define BACKUP CARD "/recovery-backup.mtd"
-#define MAIN_BACKUPS CARD "/mainos-backups"
+#define BACKUP CARD "/recovery-backup.mtd" /* Read-only legacy location. */
 #define MAIN_MAX (120ULL * 1024 * 1024)
 #define RECOV_MAX (24ULL * 1024 * 1024)
 #ifdef SDCR_BUILD
 #include "recovery-id.h"
 #define RECOVERY_KERNEL_IMG "recovery-kernel.bin"
-#define STOCK_KERNEL_IMG "stock-recovery-kernel.bin"
 #else
 #define STOCK_SIZE 16527360u
 #define STOCK_SHA "73b0f8e834d36c0fae9b23f8832df59195bd0f4252a42a1afe4dd15ce0898780"
@@ -39,8 +37,8 @@ const char *prepare_install(const char *source, const struct image *payload,
                             const struct image *recovery);
 const char *reinstall_recovery(const struct image *recovery);
 const char *restore_recovery(void);
-#ifdef SDCR_BUILD
 int stock_backup_available(void);
+#ifdef SDCR_BUILD
 /* Both authenticate installed Recovery against the app's pinned package.
  * Only boot_sdcr changes the selector. The caller handles reboot on success. */
 const char *check_sdcr(void);

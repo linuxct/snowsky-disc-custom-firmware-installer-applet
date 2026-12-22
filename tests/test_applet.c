@@ -123,7 +123,7 @@ int main(void) {
     assert(!chdir(CARD "/" APP_FOLDER) && !panel_open(0));
     identity(RECOVERY_IMG, PACKAGED_RECOVERY_SIZE, PACKAGED_RECOVERY_SHA);
     identity(RECOVERY_KERNEL_IMG, PACKAGED_KERNEL_SIZE, PACKAGED_KERNEL_SHA);
-    identity(STOCK_KERNEL_IMG, PACKAGED_KERNEL_SIZE, STOCK_KERNEL_SHA);
+    assert(access("stock-recovery-kernel.bin", F_OK) && errno == ENOENT);
     held_buttons();
     /* Without verified SDCR or a backup, two steps down opens About. */
     drive("0ddpApup");
@@ -153,7 +153,8 @@ int main(void) {
     assert(flashes == 2 && installs == 1 && reboots == 1);
     assert(!stock_backup_available());
     int fd = open(BACKUP, O_WRONLY | O_CREAT | O_EXCL, 0600);
-    assert(fd >= 0 && !close(fd) && stock_backup_available());
+    assert(fd >= 0 && !close(fd) && !stock_backup_available());
+    assert(!rename("/tmp/backup", CARD "/backup") && stock_backup_available());
     drive("dddDp8dp" "pup");
     assert(restores == 1 && reboots == 1);
     assert(!truncate(RECOVERY_IMG, PACKAGED_RECOVERY_SIZE - 1));

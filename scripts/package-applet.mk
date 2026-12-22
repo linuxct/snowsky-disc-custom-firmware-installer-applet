@@ -5,8 +5,8 @@ APP_RULES := $(lastword $(MAKEFILE_LIST))
 # Both paths package the same checked release set. Only the fallback
 # builds the two uImages, filesystem and metadata from the selected OTA.
 APP_ASSETS := $(or $(SDCR_RELEASE),.build/dist)
-APP_IMAGES := recovery-rootfs.squashfs recovery-kernel.bin stock-recovery-kernel.bin
-APP_RELEASE_FILES := $(addprefix $(APP_ASSETS)/,$(APP_IMAGES) build-info.txt custom-spl-patch.bin SHA256SUMS)
+APP_IMAGES := recovery-rootfs.squashfs recovery-kernel.bin
+APP_RELEASE_FILES := $(addprefix $(APP_ASSETS)/,$(APP_IMAGES) stock-recovery-kernel.bin build-info.txt custom-spl-patch.bin SHA256SUMS)
 CARD_APP := $(OUT)/card/$(NAME)
 CARD_IMAGES := $(addprefix $(CARD_APP)/,$(APP_IMAGES))
 ZIP := $(OUT)/$(NAME).zip
@@ -88,4 +88,5 @@ check-applet: package-applet $(OUT)/test_nand $(OUT)/test_handoff_writer $(OUT)/
 	cd $(APPLET) && python3 -m unittest discover -s tests -p test_sdcr_source.py
 	$(OUT)/test_nand
 	bash $(TESTS)/test_handoff.sh $(OUT)/test_handoff_writer $(OUT)/test_handoff_reader $(R)
-	bash $(TESTS)/test_applet.sh $(ZIP) $(R) $(LIB) $(NAME)
+	bash $(TESTS)/test_applet.sh $(ZIP) $(R) $(LIB) $(NAME) $(APP_ASSETS)/stock-recovery-kernel.bin \
+		$(if $(SDCR_RELEASE),$(SDCR_RELEASE)/sdcr-rescue.zip,$(STOCK))

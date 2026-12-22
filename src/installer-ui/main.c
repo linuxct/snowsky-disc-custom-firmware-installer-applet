@@ -252,7 +252,7 @@ static const char *recovery_task(void *arg) {
 }
 
 static const char *authenticate(void *arg) {
-    (void)arg;
+    *(int *)arg = stock_backup_available();
     return check_sdcr();
 }
 
@@ -289,15 +289,15 @@ static const char *recovery_choice(enum choice action) {
 }
 
 static int run(const struct versions *now) {
-    int recheck = 1, authenticated = 0;
+    int recheck = 1, authenticated = 0, backup = 0;
     while (platform_ready()) {
         if (recheck) {
-            const char *err = busy("Checking SDCR", "Reading installed Recovery", authenticate, NULL);
+            const char *err = busy("Checking SDCR", "Checking Recovery and backups", authenticate, &backup);
             authenticated = !err;
             dlog("Installed SDCR: %s", err ? err : "verified");
             recheck = 0;
         }
-        struct home menu = home_page(authenticated, stock_backup_available());
+        struct home menu = home_page(authenticated, backup);
         int row = select_page(&menu.page, 0);
         if (row < 0) return 1;
         enum choice action = menu.action[row];

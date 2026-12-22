@@ -12,9 +12,7 @@
 #include "device.h"
 #include "nand.h"
 #include "session.h"
-#ifdef SDCR_BUILD
 #include "backup.h"
-#endif
 
 #define REQUEST STATE_DIR "/.disc-install"
 
@@ -112,15 +110,20 @@ static const char *open_stock(struct image *img, const char *path) {
     return "Wrong stock Recovery";
 }
 
-#ifdef SDCR_BUILD
 static const char *find_stock(char relative[BACKUP_PATH]) {
-    return backup_find(BACKUP_RECOVERY, ".mtd", STOCK_SHA, relative);
+    if (!backup_find(BACKUP_RECOVERY, ".mtd", STOCK_SHA, relative)) return NULL;
+    return backup_find(BACKUP_RECOVERY, ".squashfs", STOCK_SHA, relative);
 }
 
 int stock_backup_available(void) {
-    struct stat st;
     char relative[BACKUP_PATH];
-    return (!lstat(BACKUP, &st) && S_ISREG(st.st_mode)) || !find_stock(relative);
+#ifdef SDCR_BUILD
+    if (backup_find(BACKUP_RECOVERY_KERNEL, ".bin", STOCK_KERNEL_SHA, relative)) return 0;
+#endif
+    if (!find_stock(relative)) return 1;
+    struct image legacy;
+    if (open_stock(&legacy, BACKUP)) return 0;
+    return !close(legacy.fd);
 }
 
 static const char *open_saved_stock(struct image *img) {
@@ -133,50 +136,27 @@ static const char *open_saved_stock(struct image *img) {
     return "Wrong stock Recovery";
 }
 
-static const char *copy_stock(int fd, void *target) {
-    return nand_backup(target, fd, STOCK_SIZE);
-}
-#else
-static const char *check_stock(const char *path) {
-    struct image img;
-    const char *err = open_stock(&img, path);
-    if (!err) close(img.fd);
-    return err;
-}
-#endif
+struct nand_copy {
+    struct nand *target;
+    uint64_t size;
+};
 
-/* The card may acquire a backup while we are reading NAND. Never replace
- * it. Linux 4.4 FAT lacks RENAME_NOREPLACE, so reserve the empty name
- * exclusively under the installer lock before publishing the verified file. */
-static int publish_backup(const char *tmp, const char *path) {
-    if (!renameat2(AT_FDCWD, tmp, AT_FDCWD, path, RENAME_NOREPLACE)) return 0;
-    if (errno != EINVAL && errno != EOPNOTSUPP && errno != ENOSYS) return -1;
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    if (fd < 0) return -1;
-    int rc = rename(tmp, path);
-    int saved = errno;
-    if (rc) unlink(path);
-    close(fd);
-    errno = saved;
-    return rc;
+static const char *copy_nand(int fd, void *ctx) {
+    struct nand_copy *copy = ctx;
+    return nand_backup(copy->target, fd, copy->size);
+}
+
+static const char *save_copy(struct nand *target, enum backup_target part, const char *ext,
+                             uint64_t size, const unsigned char digest[SHA_LEN]) {
+    struct nand_copy copy = {target, size};
+    return backup_save(part, ext, size, digest, copy_nand, &copy, NULL);
 }
 
 static const char *preserve_stock(struct nand *target) {
-#ifdef SDCR_BUILD
     char relative[BACKUP_PATH];
     if (!find_stock(relative)) return NULL;
-#else
-    struct stat st;
-    if (!lstat(BACKUP, &st)) {
-        FILE *log = installer_log();
-        if (log) fprintf(log, "Backup mtd4: preserving existing file\n");
-        return NULL; /* Validate only on explicit restore. */
-    }
-    if (errno != ENOENT) return "Cannot check backup";
-#endif
 
-    /* Confirmation authorizes replacing a custom recovery, not treating it
-     * as a stock backup. Only a successful read can establish a mismatch. */
+    /* Unknown Recovery images may be replaced, but never saved as stock. */
     unsigned char digest[SHA_LEN];
     const char *err = nand_backup_digest(target, STOCK_SIZE, digest);
     if (err) return err;
@@ -188,80 +168,30 @@ static const char *preserve_stock(struct nand *target) {
         fprintf(log, "Backup mtd4: installed_sha256=%s stock=%s\n", sha, stock ? "yes" : "no");
     }
     if (!stock) return NULL;
-
-#ifdef SDCR_BUILD
-    return backup_save(BACKUP_RECOVERY, ".mtd", STOCK_SIZE, digest, copy_stock, target, NULL);
-#else
-    char tmp[] = CARD "/.recovery-backup.XXXXXX";
-    int fd = mkstemp(tmp);
-    if (fd < 0) return "Cannot create backup";
-    err = nand_backup(target, fd, STOCK_SIZE);
-    if (durable_close(fd) && !err) err = "Cannot sync backup";
-    if (!err) err = check_stock(tmp);
-    if (err || publish_backup(tmp, BACKUP)) {
-        if (!err && errno != EEXIST) err = "Cannot save backup";
-        unlink(tmp);
-        return err;
-    }
-    if (flush_dir(CARD)) return "Cannot sync card";
-    return check_stock(BACKUP);
-#endif
-}
-
-/* A different installed OS gets a different file. Never replace a snapshot
- * and never show one as a loose MainOS candidate in the card-root picker. */
-#define SNAPSHOT_PATH_SIZE (sizeof MAIN_BACKUPS + 64 + sizeof "/.squashfs")
-
-static void snapshot_path(const struct request *req, char path[SNAPSHOT_PATH_SIZE]) {
-    char sha[65];
-    sha_text(req->backup_sha, sha);
-    snprintf(path, SNAPSHOT_PATH_SIZE, MAIN_BACKUPS "/%s.squashfs", sha);
+    return save_copy(target, BACKUP_RECOVERY, ".mtd", STOCK_SIZE, digest);
 }
 
 static const char *open_snapshot(const struct request *req, struct image *img) {
-    char path[SNAPSHOT_PATH_SIZE];
-    snapshot_path(req, path);
-    const char *err = image_open(img, path, req->backup_size);
-    if (err) return "Cannot read OS backup";
-    if (img->size != req->backup_size || memcmp(img->sha, req->backup_sha, SHA_LEN))
-        err = "OS backup SHA mismatch";
-    if (!err) err = image_check_header(img);
-    if (err) close(img->fd);
-    return err;
+    char hex[65], relative[BACKUP_PATH];
+    sha_text(req->backup_sha, hex);
+    /* Read old digest-named snapshots only for an already pinned rollback. */
+    if (backup_find(BACKUP_MAIN, ".squashfs", hex, relative))
+        snprintf(relative, sizeof relative, "mainos-backups/%s.squashfs", hex);
+    const char *err = backup_open(img, BACKUP_MAIN, relative);
+    if (err) return err;
+    if (img->size == req->backup_size && !memcmp(img->sha, req->backup_sha, SHA_LEN)) return NULL;
+    close(img->fd);
+    return "OS backup SHA mismatch";
 }
 
 static const char *backup_main(struct nand *target, struct request *req) {
     const char *err = nand_main_size(target, &req->backup_size);
     if (!err) err = nand_backup_digest(target, req->backup_size, req->backup_sha);
     if (err) return err;
-
-    char path[SNAPSHOT_PATH_SIZE];
-    snapshot_path(req, path);
-    fprintf(stderr, "Previous MainOS: %u bytes, %s\n", req->backup_size, path);
-    struct stat st;
-    if ((mkdir(MAIN_BACKUPS, 0755) && errno != EEXIST) ||
-        lstat(MAIN_BACKUPS, &st) || !S_ISDIR(st.st_mode)) return "Cannot create backup dir";
-    if (lstat(path, &st)) {
-        if (errno != ENOENT) return "Cannot check OS backup";
-        char tmp[] = MAIN_BACKUPS "/.saving-XXXXXX";
-        int fd = mkstemp(tmp);
-        if (fd < 0) return "Cannot create OS backup";
-        err = nand_backup(target, fd, req->backup_size);
-        if (durable_close(fd) && !err) err = "Cannot sync OS backup";
-        if (err || publish_backup(tmp, path)) {
-            if (!err && errno != EEXIST) err = "Cannot save OS backup";
-            unlink(tmp);
-            if (err) return err;
-        }
-    }
-    if (flush_dir(MAIN_BACKUPS) || flush_dir(CARD)) return "Cannot sync OS backup";
-    struct image saved;
-    err = open_snapshot(req, &saved);
-    if (!err) {
-        close(saved.fd);
-        fprintf(stderr, "Previous MainOS backup verified\n");
-    }
-    return err;
+    char hex[65], relative[BACKUP_PATH];
+    sha_text(req->backup_sha, hex);
+    if (!backup_find(BACKUP_MAIN, ".squashfs", hex, relative)) return NULL;
+    return save_copy(target, BACKUP_MAIN, ".squashfs", req->backup_size, req->backup_sha);
 }
 
 static int valid_path(const char *rel) {
@@ -409,11 +339,32 @@ const char *boot_sdcr(void) {
     return installed_sdcr(1);
 }
 
-/* No picker or card manifest can supply a kernel. The two same-length
- * uImages and the matching stock filesystem identity all come from one OTA. */
+static const char *preserve_kernel(struct nand *kernel, const unsigned char installed[SHA_LEN]) {
+    int stock = matches_sha(installed, STOCK_KERNEL_SHA);
+    FILE *log = installer_log();
+    if (log) {
+        char sha[65];
+        sha_text(installed, sha);
+        fprintf(log, "Backup mtd3: installed_sha256=%s stock=%s\n", sha, stock ? "yes" : "no");
+    }
+    if (!stock) return NULL;
+    char relative[BACKUP_PATH];
+    if (!backup_find(BACKUP_RECOVERY_KERNEL, ".bin", STOCK_KERNEL_SHA, relative)) return NULL;
+    return save_copy(kernel, BACKUP_RECOVERY_KERNEL, ".bin", PACKAGED_KERNEL_SIZE, installed);
+}
+
+/* Both same-length kernels are pinned to this OTA. A sidecar alone is
+ * never authorization, even if the backup changed since the menu opened. */
 static const char *open_kernel(struct image *image, int restore) {
-    const char *err = image_open(image, restore ? STOCK_KERNEL_IMG : RECOVERY_KERNEL_IMG,
-                                 PACKAGED_KERNEL_SIZE);
+    const char *err;
+    if (restore) {
+        char relative[BACKUP_PATH];
+        if (backup_find(BACKUP_RECOVERY_KERNEL, ".bin", STOCK_KERNEL_SHA, relative))
+            return "Need stock kernel backup";
+        err = backup_open(image, BACKUP_RECOVERY_KERNEL, relative);
+    } else {
+        err = image_open(image, RECOVERY_KERNEL_IMG, PACKAGED_KERNEL_SIZE);
+    }
     if (err) return err;
     if (image->size == PACKAGED_KERNEL_SIZE &&
         matches_sha(image->sha, restore ? STOCK_KERNEL_SHA : PACKAGED_KERNEL_SHA)) return NULL;
@@ -448,6 +399,7 @@ static const char *replace_recovery(const struct image *recovery, struct nand *o
     if (!err) err = nand_fits(target, recovery->size);
     if (!err && !restore) err = preserve_stock(target);
 #ifdef SDCR_BUILD
+    if (!err && !restore) err = preserve_kernel(kernel, installed);
     if (!err) err = require_idle(ota);
 #else
     if (!err) err = clear_request();
@@ -514,11 +466,7 @@ const char *restore_recovery(void) {
     struct nand *ota = NULL;
     const char *err = device_lock(0);
     if (err) return err;
-#ifdef SDCR_BUILD
     err = open_saved_stock(&img);
-#else
-    err = open_stock(&img, BACKUP);
-#endif
     if (!err) {
 #ifdef SDCR_BUILD
         err = nand_open_readonly(&ota, PART_OTA, installer_log());
