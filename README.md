@@ -22,9 +22,11 @@ Choose **`disc-custom-firmware-installer-sdcr.zip`** for [Snowsky Disc Custom Re
 Tap **VOL+ / VOL−** for one row or hold to scroll. **PLAY** selects once per press. Confirmations start on **Cancel**. Tapping a write action highlights it; press **PLAY** to approve.
 
 - **Install firmware** — select **I agree** to allow installation of SDCR. Choose a `.squashfs` from the card root or applet folder, check its SHA-256 and confirm the installation. The applet installs and verifies SDCR, then restarts. SDCR backs up MainOS and installs the chosen image automatically. Leave the card inserted through both reboots.
-- **Install SDCR** — replace Recovery only. MainOS, SPL and the boot selection stay unchanged.
+- **Install SDCR** — replace the Recovery filesystem and kernel only. MainOS, SPL and the boot selection stay unchanged.
 - **Reboot to recovery** — opens the menu without installing anything. Available only when installed Recovery matches this build of SDCR and no install is pending.
-- **Restore stock** — looks in `backup/Recovery/` and also accepts the old `recovery-backup.mtd` at the card root. The applet accepts only verified stock v18.
+- **Restore stock** — restores a matching stock filesystem from `backup/Recovery/` or the old `recovery-backup.mtd` at the card root, plus the original Recovery kernel from the installer.
+
+Keep both `.bin` files in the applet folder. The applet verifies the kernel and filesystem together before booting SDCR. If a Recovery write stops, stay in MainOS and retry **Install SDCR** or **Restore stock** with the complete package.
 
 In SDCR, **Backup** and **Restore** let you choose MainOS, Recovery, SPL or userdata. Restore opens in that partition’s folder. Select `..` to browse the rest of the card. Older backups still work.
 
@@ -85,7 +87,7 @@ The installer never overwrites an existing recovery backup. It creates one only 
 
 Attach both logs from the card root, including failed attempts:
 
-- `disc-install.log` — recovery writes and stock restores (`mtd4`).
+- `disc-install.log` — Recovery writes and stock restores (`mtd4`, plus `mtd3` for SDCR).
 - `disc-recovery.log` — MainOS backups, writes, retries and restores (`mtd2`).
 
 `skipped` means the block already matched. `result=verified` means every block, the full boot-device SHA-256 and the block map passed.
@@ -108,7 +110,7 @@ make
 
 The minimal installer ZIP is `.build/disc-custom-firmware-installer.zip`.
 
-For SDCR, also install CMake, fakeroot and FontTools, and authenticate `gh`. Local builds and CI use the latest stable SDCR release. If there is none, they build the latest commit on SDCR’s `main` against the latest stable OTA. A failed lookup or verification stops the build. See `SOURCE_COMMIT` in `sdcr-build-info.txt` beside the ZIP.
+For SDCR, also install CMake, fakeroot, FontTools, `CairoSVG==2.8.2` and Cairo (`libcairo2` on Ubuntu), and authenticate `gh`. Local builds and CI use the latest stable SDCR release. If there is none, they build the latest commit on SDCR’s `main` against the latest stable OTA. A failed lookup or verification stops the build. See `SOURCE_COMMIT` in `sdcr-build-info.txt` beside the ZIP.
 
 - `make sdcr` builds `.build/sdcr/disc-custom-firmware-installer.zip`.
 - `make sdcr-test` also runs the handoff and display tests (requires Bubblewrap and `qemu-mipsel-static`).

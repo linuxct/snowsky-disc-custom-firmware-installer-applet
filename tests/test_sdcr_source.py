@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
+from pathlib import Path
+import tempfile
 import unittest
-from scripts.release_sdcr_installer import REPO, resolve_source
+from scripts.release_sdcr_installer import (
+    IMAGE, INFO, KERNEL, PATCH, REPO, STOCK_KERNEL, digest, resolve_source, verify_assets,
+)
 
 
 class SourceSelection(unittest.TestCase):
@@ -34,3 +38,59 @@ class SourceSelection(unittest.TestCase):
         responses = {f'{REPO}/releases?per_page=100&page=1': [], f'{REPO}/commits/main': {'sha': 'main'}}
         with self.assertRaises(ValueError):
             resolve_source(responses.__getitem__)
+
+
+class RecoveryPair(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.directory = Path(tmp.name)
+        self.revision = 'b' * 40
+        (self.directory / IMAGE).write_bytes(b'SDCR rootfs')
+        (self.directory / PATCH).write_bytes(b'selector')
+        self.image = b'\x27\x05\x19\x56' + bytes(8) + (4).to_bytes(4, 'big') + bytes(48)
+        (self.directory / KERNEL).write_bytes(self.image + b'SDCR')
+        (self.directory / STOCK_KERNEL).write_bytes(self.image + b'FiiO')
+
+    def metadata(self, **overrides):
+        info = {
+            'SOURCE_COMMIT': self.revision, 'FIRMWARE_TAG': '2.73',
+            'STOCK_RECOVERY_SHA256': 'c' * 64, 'STOCK_RECOVERY_SIZE': 12345,
+            'SDCR_KERNEL_SHA256': digest(self.directory / KERNEL),
+            'RECOVERY_KERNEL_SHA256': digest(self.directory / STOCK_KERNEL),
+            'SELECTOR_SHA256': digest(self.directory / PATCH), 'SELECTOR_SIZE': 8,
+        }
+        info.update(overrides)
+        (self.directory / INFO).write_text(''.join(f'{key}={value}\n' for key, value in info.items()))
+        names = (IMAGE, PATCH, INFO, KERNEL, STOCK_KERNEL)
+        sums = ''.join(f'{digest(self.directory / name)}  {name}\n' for name in names)
+        (self.directory / 'SHA256SUMS').write_text(sums)
+        return {name: 'sha256:' + digest(self.directory / name) for name in (*names, 'SHA256SUMS')}
+
+    def test_release_binds_both_kernel_roles(self):
+        github = self.metadata()
+        _, hashes = verify_assets(self.directory, self.revision, github)
+        self.assertNotEqual(hashes[KERNEL], hashes[STOCK_KERNEL])
+        self.metadata(RECOVERY_KERNEL_SHA256=hashes[KERNEL], SDCR_KERNEL_SHA256=hashes[STOCK_KERNEL])
+        with self.assertRaisesRegex(ValueError, 'kernel identities'):
+            verify_assets(self.directory, self.revision)
+
+    def test_recomputed_local_checksums_cannot_replace_published_kernel(self):
+        github = self.metadata()
+        (self.directory / KERNEL).write_bytes(self.image + b'edit')
+        self.metadata()
+        with self.assertRaisesRegex(ValueError, 'GitHub digest mismatch'):
+            verify_assets(self.directory, self.revision, github)
+
+    def test_incomplete_or_unpaired_images_are_not_packaged(self):
+        for kernel in (self.image + b'FiiO', self.image + b'cut', bytes(68)):
+            with self.subTest(kernel=kernel):
+                (self.directory / KERNEL).write_bytes(kernel)
+                self.metadata()
+                with self.assertRaises(ValueError):
+                    verify_assets(self.directory, self.revision)
+
+    def test_invalid_stock_backup_pin_is_rejected(self):
+        self.metadata(STOCK_RECOVERY_SIZE=25 << 20)
+        with self.assertRaisesRegex(ValueError, 'stock Recovery identity'):
+            verify_assets(self.directory, self.revision)

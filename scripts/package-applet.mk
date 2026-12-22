@@ -2,10 +2,13 @@
 # recovery/ and the SDK inputs below belong to the selected SDCR revision.
 APP_UI := $(APPLET)/src/installer-ui
 APP_RULES := $(lastword $(MAKEFILE_LIST))
-# A published image is an input. Only the fallback depends on SDCR's
-# Recovery target, which owns OTA extraction and the embedded SPL patch.
-APP_RECOVERY := $(or $(SDCR_IMAGE),$(RECOVERY))
+# Both paths package the same checked release set. Only the fallback
+# builds the two uImages, filesystem and metadata from the selected OTA.
+APP_ASSETS := $(or $(SDCR_RELEASE),.build/dist)
+APP_IMAGES := recovery-rootfs.squashfs recovery-kernel.bin stock-recovery-kernel.bin
+APP_RELEASE_FILES := $(addprefix $(APP_ASSETS)/,$(APP_IMAGES) build-info.txt custom-spl-patch.bin SHA256SUMS)
 CARD_APP := $(OUT)/card/$(NAME)
+CARD_IMAGES := $(addprefix $(CARD_APP)/,$(APP_IMAGES))
 ZIP := $(OUT)/$(NAME).zip
 LIB := $(APPLET)/.build/usr/lib
 TESTS := $(APPLET)/tests
@@ -22,42 +25,44 @@ APP_DEPS := $(APP_INPUTS) $(wildcard $(APPLET)/src/*.h) $(APP_UI)/panel.h $(APP_
 $(OUT) $(CARD_APP):
 	mkdir -p $@
 
-# Generate both identity fields from the actual file destined for the ZIP.
-$(CARD_APP)/recovery-rootfs.squashfs: $(APP_RECOVERY) | $(CARD_APP)
+ifeq ($(SDCR_RELEASE),)
+$(APP_RELEASE_FILES) &: $(RECOVERY) $(RECOVERY_KERNEL) $(STOCK_KERNEL) $(OTA_INFO) release.py
+	$(OTA_PYTHON) release.py "$(STOCK)"
+endif
+
+$(CARD_IMAGES): $(CARD_APP)/%: $(APP_ASSETS)/% | $(CARD_APP)
 	cp $< $@
 
-$(OUT)/recovery-id.h: $(CARD_APP)/recovery-rootfs.squashfs
-	set -e; digest=$$(sha256sum $<); size=$$(stat -c %s $<); \
-	printf '#define PACKAGED_RECOVERY_SHA "%s"\n#define PACKAGED_RECOVERY_SIZE %su\n' \
-		"$${digest%% *}" "$$size" > $@
+$(OUT)/recovery-id.h: $(APP_RELEASE_FILES) $(APPLET)/scripts/release_sdcr_installer.py | $(OUT)
+	python3 $(APPLET)/scripts/release_sdcr_installer.py --header $(APP_ASSETS) $(SDCR_REV) > $@
 
 $(CARD_APP)/$(NAME): $(APP_DEPS)
 	$(CC) $(APP_CFLAGS) -s $(APP_INPUTS) $(APP_LINK) -o $@
 
-$(ZIP): $(CARD_APP)/$(NAME) $(CARD_APP)/recovery-rootfs.squashfs $(APPLET)/assets/app.json $(APPLET)/assets/icon.png
+$(ZIP): $(CARD_APP)/$(NAME) $(CARD_IMAGES) $(APPLET)/assets/app.json $(APPLET)/assets/icon.png
 	cp $(APPLET)/assets/{app.json,icon.png} $(CARD_APP)/
 	mkdir -p $(CARD_APP)/licenses
 	cp $(R)/nunito/OFL.txt $(SDK)/freetype/FTL.TXT $(APPLET)/LICENSE $(LZO)/COPYING $(CARD_APP)/licenses/
 	cp $(SDK)/lvgl/LICENSE $(CARD_APP)/licenses/LVGL.txt
 	cp $(DRIVERS)/LICENSE $(CARD_APP)/licenses/lv_drivers.txt
 	rm -f $@
-	cd $(OUT)/card && zip -q $@ $(NAME)/{app.json,icon.png,$(NAME),recovery-rootfs.squashfs,licenses/{LICENSE,FTL.TXT,OFL.txt,COPYING,LVGL.txt,lv_drivers.txt}}
+	cd $(OUT)/card && zip -q $@ $(addprefix $(NAME)/,$(APP_IMAGES)) \
+		$(NAME)/{app.json,icon.png,$(NAME),licenses/{LICENSE,FTL.TXT,OFL.txt,COPYING,LVGL.txt,lv_drivers.txt}}
 
 .PHONY: package-applet check-applet
 package-applet: $(ZIP)
 	unzip -tq $(ZIP)
-	set -o pipefail; unzip -p $(ZIP) $(NAME)/recovery-rootfs.squashfs | cmp - $(APP_RECOVERY)
+	set -eo pipefail; for image in $(APP_IMAGES); do \
+		unzip -p $(ZIP) $(NAME)/$$image | cmp - $(APP_ASSETS)/$$image; \
+	done
 	readelf -h $(CARD_APP)/$(NAME) | grep -F 'nan2008, o32, mips32r2'
 	readelf -l $(CARD_APP)/$(NAME) | grep -F '/lib/ld-linux-mipsn8.so.1'
 	cd $(OUT) && sha256sum $(NAME).zip | tee $(NAME).zip.sha256
-ifeq ($(SDCR_IMAGE),)
-	$(OTA_PYTHON) release.py "$(STOCK)"
-endif
 
 NAND_DEPS := $(TESTS)/test_nand.c $(addprefix $(APPLET)/src/,session.c nand.c device.c gpio.c squash.c) \
-             $(wildcard $(APPLET)/src/*.h) recovery/boot-flag.h recovery/backup.h recovery/backup.c
+             $(wildcard $(APPLET)/src/*.h) recovery/boot-flag.h recovery/backup.h recovery/backup.c $(OUT)/recovery-id.h
 $(OUT)/test_nand $(OUT)/test_handoff_writer: $(OUT)/%: $(TESTS)/%.c $(NAND_DEPS) $(APP_RULES) | $(OUT)
-	$(HOSTCC) -I$(APPLET)/src $(RFLAGS) -DSDCR_BUILD -DCARD='"card"' $< recovery/backup.c \
+	$(HOSTCC) -I$(APPLET)/src -I$(OUT) $(RFLAGS) -DSDCR_BUILD -DCARD='"card"' $< recovery/backup.c \
 		$(APPLET)/src/gpio.c $(APPLET)/src/squash.c $(HOSTLINK) -o $@
 
 $(OUT)/test_handoff_reader: $(TESTS)/test_handoff_reader.c tests/test_actions.c recovery/actions.c recovery/backup.c recovery/backup.h $(R)/inputs $(INSPECT) $(APP_RULES) | $(OUT)
@@ -71,7 +76,7 @@ $(OUT)/test_applet: $(TESTS)/test_applet.c $(APP_DEPS)
 
 # Smoke-test Recovery only when we built it ourselves. SDCR's standalone
 # release, SPL, USB and hardware-model suites belong to the upstream CI.
-ifeq ($(SDCR_IMAGE),)
+ifeq ($(SDCR_RELEASE),)
 check-applet: recovery-ui-test
 endif
 check-applet: package-applet $(OUT)/test_nand $(OUT)/test_handoff_writer $(OUT)/test_handoff_reader \

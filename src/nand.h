@@ -4,7 +4,12 @@
 #include <stdio.h>
 #include "image.h"
 struct nand;
-enum partition { PART_MAIN, PART_RECOVERY, PART_OTA };
+enum partition {
+    PART_MAIN, PART_RECOVERY, PART_OTA,
+#ifdef SDCR_BUILD
+    PART_RECOVERY_KERNEL,
+#endif
+};
 
 /* The running MainOS may only probe its own capacity. Actual filesystem
  * operations require the exclusive boot view held from open to close. */

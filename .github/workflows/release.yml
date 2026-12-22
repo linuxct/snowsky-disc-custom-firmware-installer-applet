@@ -35,10 +35,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y squashfs-tools zip unzip gh python3-venv libssl-dev linux-libc-dev \
-            build-essential cmake fakeroot openssl qemu-user-static bubblewrap apparmor-profiles
+            build-essential cmake fakeroot openssl libcairo2 qemu-user-static bubblewrap apparmor-profiles
           sudo apparmor_parser --replace /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
           python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install pycryptodome==3.23.0 fonttools==4.69.1
+          "$RUNNER_TEMP/venv/bin/pip" install pycryptodome==3.23.0 fonttools==4.69.1 CairoSVG==2.8.2
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
 
       - name: Install Ingenic MIPS toolchain

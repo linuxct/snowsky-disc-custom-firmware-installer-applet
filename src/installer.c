@@ -7,7 +7,9 @@
 #include <time.h>
 #include <unistd.h>
 #include "installer.h"
+#ifndef SDCR_BUILD
 #include "recovery-id.h"
+#endif
 
 #define INPUT "update.zip"
 #define PRODUCT "SNOWSKY_DISC"
@@ -81,17 +83,22 @@ int check_file(const char *path) {
 
 /* The identity comes from the executable, never from a card-side manifest. */
 const char *open_packaged_recovery(struct image *image, int preview) {
-    struct stat st;
     const char *path = RECOVERY_IMG;
+#ifndef SDCR_BUILD
+    struct stat st;
     if (lstat(path, &st) || !S_ISREG(st.st_mode)) {
         path = CARD "/" RECOVERY_IMG;
         if (lstat(path, &st) || !S_ISREG(st.st_mode)) return "Missing " RECOVERY_IMG;
     }
+#endif
     const char *reason = image_open(image, path, RECOV_MAX);
     if (reason) return reason;
     char sha[65];
     sha_text(image->sha, sha);
     if (strcmp(sha, PACKAGED_RECOVERY_SHA)) reason = "Wrong recovery image";
+#ifdef SDCR_BUILD
+    if (image->size != PACKAGED_RECOVERY_SIZE) reason = "Wrong recovery image";
+#endif
     if (!reason && !preview) reason = image_check_boot(image, 1);
     if (reason) {
         close(image->fd);

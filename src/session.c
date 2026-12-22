@@ -96,21 +96,20 @@ static int durable_close(int fd) {
     return close(fd) || rc;
 }
 
-/* Only a canonical stock recovery 18 can be labelled stock. The previous
- * app's whole-partition dumps are eligible only if the same prefix matches.
- * Never restore unused trailing NAND blocks, OOB or a card's physical map. */
-static int stock_digest(const unsigned char digest[SHA_LEN]) {
+static int matches_sha(const unsigned char digest[SHA_LEN], const char *expected) {
     char sha[65];
     sha_text(digest, sha);
-    return !strcmp(sha, STOCK_SHA);
+    return !strcmp(sha, expected);
 }
 
+/* The previous app's whole-partition dumps are eligible only if the stock
+ * prefix matches. Never restore unused NAND blocks, OOB or a physical map. */
 static const char *open_stock(struct image *img, const char *path) {
     const char *err = image_open_backup(img, path, STOCK_SIZE);
     if (err) return err;
-    if (stock_digest(img->sha)) return NULL;
+    if (matches_sha(img->sha, STOCK_SHA)) return NULL;
     close(img->fd);
-    return "Not stock recovery 18";
+    return "Wrong stock Recovery";
 }
 
 #ifdef SDCR_BUILD
@@ -129,9 +128,9 @@ static const char *open_saved_stock(struct image *img) {
     if (find_stock(relative)) return open_stock(img, BACKUP);
     const char *err = backup_open(img, BACKUP_RECOVERY, relative);
     if (err) return err;
-    if (img->size == STOCK_SIZE && stock_digest(img->sha)) return NULL;
+    if (img->size == STOCK_SIZE && matches_sha(img->sha, STOCK_SHA)) return NULL;
     close(img->fd);
-    return "Not stock recovery 18";
+    return "Wrong stock Recovery";
 }
 
 static const char *copy_stock(int fd, void *target) {
@@ -181,12 +180,12 @@ static const char *preserve_stock(struct nand *target) {
     unsigned char digest[SHA_LEN];
     const char *err = nand_backup_digest(target, STOCK_SIZE, digest);
     if (err) return err;
-    int stock = stock_digest(digest);
+    int stock = matches_sha(digest, STOCK_SHA);
     FILE *log = installer_log();
     if (log) {
         char sha[65];
         sha_text(digest, sha);
-        fprintf(log, "Backup mtd4: installed_sha256=%s stock_v18=%s\n", sha, stock ? "yes" : "no");
+        fprintf(log, "Backup mtd4: installed_sha256=%s stock=%s\n", sha, stock ? "yes" : "no");
     }
     if (!stock) return NULL;
 
@@ -378,37 +377,48 @@ static const char *require_idle(struct nand *ota) {
     return nand_require_main(ota);
 }
 
-static const char *installed_sdcr(uint64_t size, const char *sha, int boot) {
-    if (!size || size > RECOV_MAX || !sha) return "Invalid Recovery identity";
+static const char *installed_sdcr(int boot) {
     const char *err = device_lock(0);
     if (err) return err;
-    struct nand *ota = NULL, *target = NULL;
+    struct nand *ota = NULL, *target = NULL, *kernel = NULL;
     FILE *log = installer_log();
     err = boot ? nand_open(&ota, PART_OTA, log) : nand_open_readonly(&ota, PART_OTA, log);
     if (!err) err = require_idle(ota);
     if (!err) err = nand_open_readonly(&target, PART_RECOVERY, log);
+    if (!err) err = nand_open_readonly(&kernel, PART_RECOVERY_KERNEL, log);
     unsigned char digest[SHA_LEN];
-    if (!err) err = nand_backup_digest(target, size, digest);
-    if (!err) {
-        char hex[65];
-        sha_text(digest, hex);
-        if (strcmp(hex, sha)) err = "Recovery SHA-256 mismatch";
-    }
+    if (!err) err = nand_backup_digest(target, PACKAGED_RECOVERY_SIZE, digest);
+    if (!err && !matches_sha(digest, PACKAGED_RECOVERY_SHA)) err = "Recovery SHA-256 mismatch";
+    if (!err) err = nand_backup_digest(kernel, PACKAGED_KERNEL_SIZE, digest);
+    if (!err && !matches_sha(digest, PACKAGED_KERNEL_SHA)) err = "Recovery kernel mismatch";
     if (!err && boot) err = check_power();
     if (!err) err = require_idle(ota);
     if (!err && boot) err = nand_flag(ota, 1);
+    nand_close(kernel);
     nand_close(target);
     nand_close(ota);
     device_unlock();
     return err;
 }
 
-const char *check_sdcr(uint64_t size, const char *sha) {
-    return installed_sdcr(size, sha, 0);
+const char *check_sdcr(void) {
+    return installed_sdcr(0);
 }
 
-const char *boot_sdcr(uint64_t size, const char *sha) {
-    return installed_sdcr(size, sha, 1);
+const char *boot_sdcr(void) {
+    return installed_sdcr(1);
+}
+
+/* No picker or card manifest can supply a kernel. The two same-length
+ * uImages and the matching stock filesystem identity all come from one OTA. */
+static const char *open_kernel(struct image *image, int restore) {
+    const char *err = image_open(image, restore ? STOCK_KERNEL_IMG : RECOVERY_KERNEL_IMG,
+                                 PACKAGED_KERNEL_SIZE);
+    if (err) return err;
+    if (image->size == PACKAGED_KERNEL_SIZE &&
+        matches_sha(image->sha, restore ? STOCK_KERNEL_SHA : PACKAGED_KERNEL_SHA)) return NULL;
+    close(image->fd);
+    return "Wrong Recovery kernel";
 }
 #endif
 
@@ -418,11 +428,23 @@ static const char *replace_recovery(const struct image *recovery, struct nand *o
 #ifdef SDCR_BUILD
     const char *err = require_idle(ota);
     if (err) return err;
+    if (recovery->size != (restore ? STOCK_SIZE : PACKAGED_RECOVERY_SIZE) ||
+        !matches_sha(recovery->sha, restore ? STOCK_SHA : PACKAGED_RECOVERY_SHA))
+        return "Wrong Recovery filesystem";
+    struct image image;
+    err = open_kernel(&image, restore);
+    if (err) return err;
+    struct nand *kernel = NULL;
+    unsigned char installed[SHA_LEN];
+    err = nand_open(&kernel, PART_RECOVERY_KERNEL, installer_log());
+    /* Prove capacity, bad-block map and both read paths before either
+     * erase. A readable partial write is repairable by the same action. */
+    if (!err) err = nand_backup_digest(kernel, image.size, installed);
 #else
     (void)ota;
-    const char *err;
+    const char *err = NULL;
 #endif
-    err = nand_open(&target, PART_RECOVERY, installer_log());
+    if (!err) err = nand_open(&target, PART_RECOVERY, installer_log());
     if (!err) err = nand_fits(target, recovery->size);
     if (!err && !restore) err = preserve_stock(target);
 #ifdef SDCR_BUILD
@@ -432,6 +454,17 @@ static const char *replace_recovery(const struct image *recovery, struct nand *o
 #endif
     if (!err) err = check_power();
     if (!err) err = nand_flash(target, recovery, NULL, NULL);
+#ifdef SDCR_BUILD
+    /* Ignore unused bytes beyond the uImage, even in its last eraseblock.
+     * A matching boot stream must not be rewritten merely to normalize padding. */
+    if (!err && memcmp(installed, image.sha, SHA_LEN)) {
+        err = require_idle(ota);
+        if (!err) err = check_power();
+        if (!err) err = nand_flash(kernel, &image, NULL, NULL);
+    }
+    nand_close(kernel);
+    close(image.fd);
+#endif
     nand_close(target);
     return err;
 }

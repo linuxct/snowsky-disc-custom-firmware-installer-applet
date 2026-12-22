@@ -13,9 +13,12 @@ import tempfile
 REPO = 'linuxct/snowsky-disc-custom-recovery'
 ARCHIVE = 'linuxct/snowsky-disc-firmware-archive'
 IMAGE = 'recovery-rootfs.squashfs'
+KERNEL = 'recovery-kernel.bin'
+STOCK_KERNEL = 'stock-recovery-kernel.bin'
+IMAGES = (IMAGE, KERNEL, STOCK_KERNEL)
 PATCH = 'custom-spl-patch.bin'
 INFO = 'build-info.txt'
-ASSETS = (IMAGE, PATCH, INFO, 'SHA256SUMS')
+ASSETS = (*IMAGES, PATCH, INFO, 'SHA256SUMS')
 APP = 'disc-custom-firmware-installer'
 OUTPUT = Path('.build/sdcr-release')
 
@@ -59,7 +62,7 @@ def verify_assets(directory, revision, github=None):
         for name, sha in hashes.items():
             if github[name] != 'sha256:' + sha:
                 raise ValueError(f'GitHub digest mismatch: {name}')
-    expected = {f'{hashes[name]}  {name}' for name in (IMAGE, PATCH, INFO)}
+    expected = {f'{hashes[name]}  {name}' for name in (*IMAGES, PATCH, INFO)}
     if sorted((directory / 'SHA256SUMS').read_text().splitlines()) != sorted(expected):
         raise ValueError('SDCR SHA256SUMS mismatch')
     lines = (directory / INFO).read_text().splitlines()
@@ -70,9 +73,33 @@ def verify_assets(directory, revision, github=None):
         raise ValueError('Invalid SDCR firmware version')
     if not 0 < (directory / IMAGE).stat().st_size <= 24 << 20:
         raise ValueError('Invalid SDCR image size')
+    if not re.fullmatch('[0-9a-f]{64}', info['STOCK_RECOVERY_SHA256']) or not 0 < int(info['STOCK_RECOVERY_SIZE']) <= 24 << 20:
+        raise ValueError('Invalid stock Recovery identity')
+    if (info['RECOVERY_KERNEL_SHA256'] != hashes[STOCK_KERNEL] or
+            info['SDCR_KERNEL_SHA256'] != hashes[KERNEL] or hashes[KERNEL] == hashes[STOCK_KERNEL]):
+        raise ValueError('Invalid Recovery kernel identities')
+    kernel_size = (directory / STOCK_KERNEL).stat().st_size
+    if not 64 < kernel_size <= 8 << 20 or (directory / KERNEL).stat().st_size != kernel_size:
+        raise ValueError('Invalid Recovery kernel sizes')
+    for name in (KERNEL, STOCK_KERNEL):
+        with (directory / name).open('rb') as f:
+            header = f.read(64)
+        if header[:4] != b'\x27\x05\x19\x56' or int.from_bytes(header[12:16], 'big') != kernel_size - 64:
+            raise ValueError(f'Invalid Recovery uImage: {name}')
     if info['SELECTOR_SHA256'] != hashes[PATCH] or int(info['SELECTOR_SIZE']) != (directory / PATCH).stat().st_size:
         raise ValueError('Invalid SDCR patch')
-    return info, hashes[IMAGE]
+    return info, hashes
+
+
+def recovery_header(directory, revision):
+    info, hashes = verify_assets(directory, revision)
+    return (f'#define PACKAGED_RECOVERY_SHA "{hashes[IMAGE]}"\n'
+            f'#define PACKAGED_RECOVERY_SIZE {(directory / IMAGE).stat().st_size}u\n'
+            f'#define PACKAGED_KERNEL_SHA "{hashes[KERNEL]}"\n'
+            f'#define PACKAGED_KERNEL_SIZE {(directory / KERNEL).stat().st_size}u\n'
+            f'#define STOCK_KERNEL_SHA "{hashes[STOCK_KERNEL]}"\n'
+            f'#define STOCK_SHA "{info["STOCK_RECOVERY_SHA256"]}"\n'
+            f'#define STOCK_SIZE {int(info["STOCK_RECOVERY_SIZE"])}u\n')
 
 
 def download(release, directory):
@@ -96,23 +123,24 @@ def package(work, revision, tag, github, local):
     if tag:
         print(f'Using SDCR {tag} ({revision})', flush=True)
         assets = work
-        _, image_sha = verify_assets(assets, revision, github)
-        make.append(f'SDCR_IMAGE={assets / IMAGE}')
+        _, hashes = verify_assets(assets, revision, github)
+        make.append(f'SDCR_RELEASE={assets}')
     else:
         print(f'No stable SDCR release; building {revision}', flush=True)
         assets = src / '.build/dist'
         ota_file = work / 'ota.json'
         ota_file.write_text(json.dumps(api(f'{ARCHIVE}/releases/latest')))
-        make.extend(['SDCR_IMAGE=', f'OTA_RELEASE_JSON={ota_file}', f'GITHUB_SHA={revision}'])
+        make.extend(['SDCR_RELEASE=', f'OTA_RELEASE_JSON={ota_file}', f'GITHUB_SHA={revision}'])
 
     env = os.environ.copy()
     for name in ('GH_TOKEN', 'GITHUB_TOKEN', 'MAKEFLAGS', 'MFLAGS', 'MAKEOVERRIDES'):
         env.pop(name, None)
     subprocess.run(make, env=env, check=True)
     if not tag:
-        _, image_sha = verify_assets(assets, revision)
-    if digest(out / 'card' / APP / IMAGE) != image_sha:
-        raise ValueError('Installer did not package the selected SDCR')
+        _, hashes = verify_assets(assets, revision)
+    for name in IMAGES:
+        if digest(out / 'card' / APP / name) != hashes[name]:
+            raise ValueError(f'Installer did not package the selected {name}')
 
     dest = Path('.build/sdcr') if local else OUTPUT
     dest.mkdir(parents=True, exist_ok=True)
@@ -123,13 +151,17 @@ def package(work, revision, tag, github, local):
     (out / f'{APP}.zip').replace(archive)
     archive.with_suffix('.zip.sha256').write_text(f'{digest(archive)}  {archive.name}\n')
     (dest / 'sdcr-build-info.txt').write_text(
-        f'SDCR_REF={tag or revision}\nSDCR_ROOTFS_SHA256={image_sha}\n' + (assets / INFO).read_text())
+        f'SDCR_REF={tag or revision}\nSDCR_ROOTFS_SHA256={hashes[IMAGE]}\n' + (assets / INFO).read_text())
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--local', choices=('sdcr', 'sdcr-test'))
+    parser.add_argument('--header', nargs=2, metavar=('DIRECTORY', 'REVISION'))
     args = parser.parse_args()
+    if args.header:
+        print(recovery_header(Path(args.header[0]), args.header[1]), end='')
+        raise SystemExit
     release, revision = resolve_source()
     tag = release['tag_name'] if release else None
     Path('.build').mkdir(exist_ok=True)

@@ -43,15 +43,14 @@ int main(int argc, char **argv) {
     unsigned char sha[SHA_LEN];
     assert(!hash_block(root.data, STOCK_SIZE, sha));
     sha_text(sha, expected);
+    package_fixture(&recovery);
 
     if (plain) {
-        char hex[65];
-        sha_text(recovery.sha, hex);
         assert(!reinstall_recovery(&recovery));
         assert(!ota.erases[0] && install_state() == NO_REQUEST);
-        assert(!check_sdcr(recovery.size, hex));
+        assert(!check_sdcr());
         assert(!ota.writable && !ota.programs[0] && !memcmp(ota.data[0], "ota:backup ", 11));
-        assert(!boot_sdcr(recovery.size, hex));
+        assert(!boot_sdcr());
     } else {
         const char *path = !strcmp(argv[2], "root") ? CARD "/" NAME : "./" NAME;
         struct image selected;
@@ -62,6 +61,7 @@ int main(int argc, char **argv) {
     assert(!close(recovery.fd));
     verify_stock_copy();
     assert(root.programs[0] == 1 && !memcmp(root.data[0], input, B));
+    assert(kernel.programs[0] == 1 && kernel.data[2][16] == CUSTOM_BYTE);
     assert(install_state() == (plain ? NO_REQUEST : READY));
     assert(ota.programs[0] == 1 && !memcmp(ota.data[0], "ota:kernel2", 11));
     save("mtd5", ota.data[0], PAGE_BYTES);

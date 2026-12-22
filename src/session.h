@@ -18,8 +18,14 @@
 #define MAIN_BACKUPS CARD "/mainos-backups"
 #define MAIN_MAX (120ULL * 1024 * 1024)
 #define RECOV_MAX (24ULL * 1024 * 1024)
+#ifdef SDCR_BUILD
+#include "recovery-id.h"
+#define RECOVERY_KERNEL_IMG "recovery-kernel.bin"
+#define STOCK_KERNEL_IMG "stock-recovery-kernel.bin"
+#else
 #define STOCK_SIZE 16527360u
 #define STOCK_SHA "73b0f8e834d36c0fae9b23f8832df59195bd0f4252a42a1afe4dd15ce0898780"
+#endif
 
 /* The request lives on persistent userdata, not the removable source medium.
  * Only READY is automatic. Keep RUNNING=2: older recovery builds used it
@@ -37,8 +43,8 @@ const char *restore_recovery(void);
 int stock_backup_available(void);
 /* Both authenticate installed Recovery against the app's pinned package.
  * Only boot_sdcr changes the selector. The caller handles reboot on success. */
-const char *check_sdcr(uint64_t size, const char *sha);
-const char *boot_sdcr(uint64_t size, const char *sha);
+const char *check_sdcr(void);
+const char *boot_sdcr(void);
 #endif
 enum install_state install_state(void);
 const char *cancel_install(void);

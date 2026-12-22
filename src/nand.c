@@ -30,7 +30,29 @@ static const struct target targets[] = {
     [PART_MAIN]     = {2, 128 * MIB, "rootfs"},
     [PART_RECOVERY] = {4,  25 * MIB, "rootfs2"},
     [PART_OTA]      = {5,       MIB, "ota"},
+#ifdef SDCR_BUILD
+    [PART_RECOVERY_KERNEL] = {3, 8 * MIB, "kernel2"},
+#endif
 };
+
+#ifdef SDCR_BUILD
+/* /proc/mtd does not expose offsets. A name and size alone do not rule
+ * out the other 8 MiB kernel, or guard against overlapping slot writes. */
+static int offset_matches(enum partition part) {
+    static const unsigned offsets[] = {
+        [PART_MAIN] = 0x00a00000, [PART_RECOVERY_KERNEL] = 0x08a00000,
+        [PART_RECOVERY] = 0x09200000, [PART_OTA] = 0x0ab00000,
+    };
+    char path[64], expected[32], value[32];
+    snprintf(path, sizeof path, "/sys/class/mtd/mtd%u/offset", targets[part].index);
+    FILE *f = fopen(path, "re");
+    if (!f) return 0;
+    snprintf(expected, sizeof expected, "%u\n", offsets[part]);
+    int match = fgets(value, sizeof value, f) && !strcmp(value, expected) &&
+                fgetc(f) == EOF && !ferror(f);
+    return !fclose(f) && match;
+}
+#endif
 
 struct nand {
     int raw, view, view_checked;
@@ -133,6 +155,9 @@ static const char *open_target(struct nand **out, enum partition part, enum acce
     if ((unsigned)part >= sizeof targets / sizeof targets[0]) return "Invalid NAND target";
     const struct target *t = &targets[part];
     if (!partition_matches(t)) return "Unexpected NAND partitions";
+#ifdef SDCR_BUILD
+    if (!offset_matches(part)) return "Unexpected NAND offset";
+#endif
     /* OTA is a physical address, not a stream of good blocks. */
     unsigned total = part == PART_OTA ? 1 : t->size / BLOCK_SIZE_BYTES;
     struct nand *n = malloc(sizeof *n + total * sizeof n->good[0]);

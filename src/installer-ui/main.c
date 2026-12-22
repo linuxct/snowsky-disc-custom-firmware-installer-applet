@@ -8,7 +8,6 @@
 #include "card.h"
 #include "storage.h"
 #include "platform.h"
-#include "recovery-id.h"
 
 enum choice { FIRMWARE, SDCR_ONLY, REBOOT_SDCR, RESTORE_STOCK, ABOUT, EXIT_APP };
 _Static_assert(EXIT_APP < ROWS, "All installer actions must fit on the home screen");
@@ -154,8 +153,7 @@ struct selection {
 
 static const char *review(void *arg) {
     struct selection *s = arg;
-    const char *err = open_packaged_recovery(&s->recovery, 0);
-    if (!err) err = open_main_image(&s->os, s->path);
+    const char *err = open_main_image(&s->os, s->path);
     if (!err) err = image_check_boot(&s->os, 0);
     /* Run the same no-loop parser SDCR will run after reboot, too. */
     if (!err) err = inspect_main(s->os.fd, s->os.size, &s->os, 0);
@@ -163,8 +161,9 @@ static const char *review(void *arg) {
 }
 
 static const char *arm_firmware(void *arg) {
-    const struct selection *s = arg;
-    return prepare_install(s->path, &s->os, &s->recovery);
+    struct selection *s = arg;
+    const char *err = open_packaged_recovery(&s->recovery, 0);
+    return err ? err : prepare_install(s->path, &s->os, &s->recovery);
 }
 
 static const char *restart_player(const char *destination) {
@@ -215,7 +214,7 @@ static const char *firmware(const struct versions *now, int preview) {
         err = open_packaged_recovery(&s.recovery, 1);
         if (!err) err = open_main_image(&s.os, path);
         if (!err) err = image_check_header(&s.os);
-    } else err = busy("Checking images", "Verifying SDCR and MainOS", review, &s);
+    } else err = busy("Checking image", "Verifying MainOS", review, &s);
     int armed = 0;
     if (!err) {
         sha_text(s.os.sha, sha);
@@ -246,7 +245,7 @@ static const char *recovery_task(void *arg) {
         close(recovery.fd);
         return err;
     }
-    case REBOOT_SDCR: return boot_sdcr(PACKAGED_RECOVERY_SIZE, PACKAGED_RECOVERY_SHA);
+    case REBOOT_SDCR: return boot_sdcr();
     case RESTORE_STOCK: return restore_recovery();
     default: return "Invalid operation";
     }
@@ -254,19 +253,19 @@ static const char *recovery_task(void *arg) {
 
 static const char *authenticate(void *arg) {
     (void)arg;
-    return check_sdcr(PACKAGED_RECOVERY_SIZE, PACKAGED_RECOVERY_SHA);
+    return check_sdcr();
 }
 
 static const char *recovery_choice(enum choice action) {
     struct page p;
     const char *title, *message;
     if (action == SDCR_ONLY) {
-        p = approval("Install SDCR", "Snowsky Disc Custom Recovery", "MainOS and SPL unchanged",
+        p = approval("Install SDCR", "Recovery kernel and filesystem", "MainOS and SPL unchanged",
                      PACKAGED_RECOVERY_SHA, "Install SDCR");
         title = "Installing SDCR";
         message = "Writing and verifying Recovery";
     } else if (action == RESTORE_STOCK) {
-        p = approval("Restore stock", "Restore stock Recovery?", "MainOS and SPL unchanged",
+        p = approval("Restore stock", "Stock kernel and Recovery", "MainOS and SPL unchanged",
                      STOCK_SHA, "Restore stock");
         title = "Restoring";
         message = "Verifying stock Recovery";

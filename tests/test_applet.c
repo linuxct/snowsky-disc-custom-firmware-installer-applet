@@ -78,24 +78,17 @@ enum key __wrap_platform_poll(void) {
     return NAV_NONE;
 }
 
-static void identity(uint64_t size, const char *sha) {
-    static char hex[65];
-    static uint64_t bytes;
-    if (!bytes) {
-        struct image image;
-        assert(!image_open(&image, RECOVERY_IMG, RECOV_MAX));
-        sha_text(image.sha, hex);
-        bytes = image.size;
-        close(image.fd);
-    }
-    assert(size == bytes && !strcmp(sha, hex));
+static void identity(const char *path, uint64_t size, const char *sha) {
+    char hex[65];
+    struct image image;
+    assert(!image_open(&image, path, size));
+    sha_text(image.sha, hex);
+    assert(size == image.size && !strcmp(sha, hex) && !close(image.fd));
 }
-const char *__wrap_check_sdcr(uint64_t size, const char *sha) {
-    identity(size, sha);
+const char *__wrap_check_sdcr(void) {
     return trusted ? NULL : "Recovery SHA-256 mismatch";
 }
-const char *__wrap_boot_sdcr(uint64_t size, const char *sha) {
-    identity(size, sha);
+const char *__wrap_boot_sdcr(void) {
     ++boots;
     if (lose_trust) trusted = 0;
     return trusted ? NULL : "Recovery SHA-256 mismatch";
@@ -128,6 +121,9 @@ static void drive(const char *events) {
 
 int main(void) {
     assert(!chdir(CARD "/" APP_FOLDER) && !panel_open(0));
+    identity(RECOVERY_IMG, PACKAGED_RECOVERY_SIZE, PACKAGED_RECOVERY_SHA);
+    identity(RECOVERY_KERNEL_IMG, PACKAGED_KERNEL_SIZE, PACKAGED_KERNEL_SHA);
+    identity(STOCK_KERNEL_IMG, PACKAGED_KERNEL_SIZE, STOCK_KERNEL_SHA);
     held_buttons();
     /* Without verified SDCR or a backup, two steps down opens About. */
     drive("0ddpApup");
