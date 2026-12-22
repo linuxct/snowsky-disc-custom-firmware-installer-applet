@@ -11,7 +11,7 @@ Install custom firmware or [Snowsky Disc Custom Recovery (SDCR)](https://github.
 
 ## Before you start
 
-- **Player:** stock NAND layout, battery above 40% or USB power connected.
+- **Player:** stock NAND layout, battery above 40% or USB power connected. The installer uses FiiO’s NAND driver for all 21 known 256 MiB variants. It never writes the SPL.
 - **SD card:** leave 128 MiB free for the previous MainOS, plus 24 MiB for the original Recovery kernel and filesystem.
 - **MainOS:** a trusted, unencrypted LZO SquashFS 4.0 image for your kernel, up to 120 MiB.
 
@@ -90,6 +90,6 @@ Optional: `bash scripts/build-dropbear-rootfs.sh stock-2.73.squashfs custom.squa
 
 </details>
 
-Thanks to [Oleg Antonyan](https://github.com/olegantonyan) for [reporting the bad-block issue](https://github.com/linuxct/snowsky-disc-custom-firmware-installer-applet/issues/1) and documenting the DISC’s NAND behavior in [discfw](https://github.com/olegantonyan/discfw).
+Thanks to [Oleg Antonyan](https://github.com/olegantonyan) for reporting the [bad-block issue and NAND variants](https://github.com/linuxct/snowsky-disc-custom-firmware-installer-applet/issues/1#issuecomment-7950707987) and documenting the DISC’s NAND behavior in [discfw](https://github.com/olegantonyan/discfw).
 
 [AGPL-3.0](LICENSE) applies to the installer, not to FiiO firmware.

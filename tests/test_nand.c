@@ -73,6 +73,7 @@ static struct disk {
 } root, ota, kernel;
 static enum fault fault;
 static unsigned affected;
+static unsigned spare_bytes = 64;
 static int fault_kernel;
 
 static struct disk *disk_for(int fd) {
@@ -181,6 +182,7 @@ static int sim_ioctl(int fd, unsigned long op, void *arg) {
             .flags = fault == NO_WRITE ? 0 : MTD_WRITEABLE,
             .size = fault == WRONG_SIZE ? B : blocks * B,
             .writesize = fault == WRONG_PAGE ? 4096 : 2048,
+            .oobsize = spare_bytes,
             .erasesize = fault == WRONG_ERASE ? B / 2 : B,
         };
         return fault == NO_INFO ? -1 : 0;
@@ -303,6 +305,15 @@ static void test_preflight(void) {
         assert(nand_open(&n, PART_MAIN, NULL) && !n);
     }
     reset();
+    spare_bytes = 32;
+    assert(nand_open(&n, PART_MAIN, NULL) && !n);
+    assert(nand_open(&n, PART_RECOVERY, NULL) && !n);
+    assert(nand_open(&n, PART_OTA, NULL) && !n);
+#ifdef SDCR_BUILD
+    assert(nand_open(&n, PART_RECOVERY_KERNEL, NULL) && !n);
+#endif
+    assert(!root.erases[0] && !kernel.erases[0] && !ota.erases[0]);
+    spare_bytes = 64;
     table = "mtd2: 08000000 00020000 \"rootfs2\"\n";
     assert(nand_open(&n, PART_MAIN, NULL));
     table = "mtd3: 08000000 00020000 \"rootfs\"\n";
@@ -1428,6 +1439,8 @@ int main(void) {
     assert(!image_open(&img, path, sizeof input));
     assert(!unlink(path));
     test_preflight();
+    test_mapping();
+    spare_bytes = 128; /* XT26G02C: same bad-block map and payload, larger spare area. */
     test_mapping();
     test_interruptions(fd);
     test_verification();

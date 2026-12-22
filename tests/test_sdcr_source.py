@@ -56,6 +56,7 @@ class RecoveryPair(unittest.TestCase):
     def metadata(self, **overrides):
         info = {
             'SOURCE_COMMIT': self.revision, 'FIRMWARE_TAG': '2.73',
+            'NAND_PROFILES_SHA256': 'd' * 64,
             'STOCK_RECOVERY_SHA256': 'c' * 64, 'STOCK_RECOVERY_SIZE': 12345,
             'SDCR_KERNEL_SHA256': digest(self.directory / KERNEL),
             'RECOVERY_KERNEL_SHA256': digest(self.directory / STOCK_KERNEL),
@@ -98,13 +99,16 @@ class RecoveryPair(unittest.TestCase):
         root.write_bytes(b'original recovery')
         archive = self.directory / RESCUE
         checksum = self.directory / (RESCUE + '.sha256')
+        profiles = self.directory / 'nand_profiles.h'
+        profiles.write_bytes(b'current NAND profiles')
         for revision, ota, image in [('b', 'a', boot), ('c', 'a', boot), ('b', 'd', boot), ('b', 'a', root)]:
             with self.subTest(revision=revision, ota=ota, image=image.name):
                 github = self.metadata(OTA_SHA256='a' * 64, STOCK_SPL_SHA256=digest(boot),
-                                       STOCK_RECOVERY_SHA256=digest(root))
+                                       STOCK_RECOVERY_SHA256=digest(root), NAND_PROFILES_SHA256=digest(profiles))
                 with ZipFile(archive, 'w') as kit:
                     kit.writestr('sources.txt', f'SDCR: https://github.com/{REPO}/tree/{revision * 40}\n'
                                                 f'OTA SHA-256: {ota * 64}\n')
+                    kit.write(profiles, 'spl/nand_profiles.h')
                     kit.write(self.directory / STOCK_KERNEL, STOCK_KERNEL)
                     kit.write(root, root.name)
                     kit.write(image, boot.name)
@@ -114,6 +118,14 @@ class RecoveryPair(unittest.TestCase):
                 if (revision, ota, image) == ('b', 'a', boot):
                     _, hashes = verify_assets(self.directory, self.revision, github, rescue=True)
                     self.assertEqual(hashes[RESCUE], digest(archive))
+                    wrong = self.metadata(OTA_SHA256='a' * 64, STOCK_SPL_SHA256=digest(boot),
+                                          STOCK_RECOVERY_SHA256=digest(root))
+                    wrong.update({f.name: github[f.name] for f in (archive, checksum)})
+                    with self.assertRaisesRegex(ValueError, 'NAND profiles'):
+                        verify_assets(self.directory, self.revision, wrong, rescue=True)
+                    github.update(self.metadata(OTA_SHA256='a' * 64, STOCK_SPL_SHA256=digest(boot),
+                                                STOCK_RECOVERY_SHA256=digest(root),
+                                                NAND_PROFILES_SHA256=digest(profiles)))
                     checksum.write_text(f'{"e" * 64}  {RESCUE}\n')
                     with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
                         verify_assets(self.directory, self.revision, rescue=True)

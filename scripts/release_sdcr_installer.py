@@ -69,6 +69,9 @@ def verify_rescue(directory, info, sha):
         if (f'SDCR: https://github.com/{REPO}/tree/{info["SOURCE_COMMIT"]}' not in sources or
                 f'OTA SHA-256: {info["OTA_SHA256"]}' not in sources):
             raise ValueError('Rescue kit does not match SDCR revision and OTA')
+        with kit.open('spl/nand_profiles.h') as profiles:
+            if file_digest(profiles, 'sha256').hexdigest() != info['NAND_PROFILES_SHA256']:
+                raise ValueError('Rescue NAND profiles do not match SDCR')
         for name, key in (('stock-boot.bin', 'STOCK_SPL_SHA256'),
                           (STOCK_KERNEL, 'RECOVERY_KERNEL_SHA256'),
                           ('stock-recovery.squashfs', 'STOCK_RECOVERY_SHA256')):
@@ -91,6 +94,8 @@ def verify_assets(directory, revision, github=None, *, rescue=False):
     info = dict(line.split('=', 1) for line in lines)
     if len(info) != len(lines) or info['SOURCE_COMMIT'] != revision:
         raise ValueError('SDCR build metadata does not match the selected commit')
+    if not re.fullmatch('[0-9a-f]{64}', info.get('NAND_PROFILES_SHA256', '')):
+        raise ValueError('Missing SDCR NAND profiles')
     if not re.fullmatch(r'[0-9]+\.[0-9]{2}', info['FIRMWARE_TAG']):
         raise ValueError('Invalid SDCR firmware version')
     if not 0 < (directory / IMAGE).stat().st_size <= 24 << 20:

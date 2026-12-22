@@ -113,9 +113,11 @@ static int raw_matches(int fd, const struct target *t) {
     return !fstat(fd, &st) && S_ISCHR(st.st_mode) &&
            st.st_rdev == makedev(MTD_CHAR_MAJOR, 2 * t->index) &&
            !ioctl(fd, MEMGETINFO, &info) &&
-           (info.type == MTD_NANDFLASH || info.type == MTD_MLCNANDFLASH) &&
-           (info.flags & MTD_WRITEABLE) && info.size == t->size &&
-           info.writesize == PAGE_BYTES && info.erasesize == BLOCK_SIZE_BYTES;
+           info.type == MTD_NANDFLASH && (info.flags & MTD_WRITEABLE) && info.size == t->size &&
+           info.writesize == PAGE_BYTES && info.erasesize == BLOCK_SIZE_BYTES &&
+           /* FiiO's SFC driver handles ECC and plane selection. Both spare
+            * sizes occur on stock DISC parts; neither enters the payload. */
+           (info.oobsize == 64 || info.oobsize == 128);
 }
 
 static int bad_block(const struct nand *n, off_t offset) {
