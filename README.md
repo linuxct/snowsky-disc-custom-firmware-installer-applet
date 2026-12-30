@@ -47,7 +47,7 @@ Keep each pair together, for example `backup/MainOS/2026-12-22T09-54-00Z.squashf
 
 - **Userdata** is unencrypted and contains private files. Restoring it replaces current data. If interrupted, retry with the same backup.
 - **Recovery** in SDCR restores only the filesystem and requires running from RAM. Use the applet’s **Restore stock** for both parts.
-- **SPL** accepts only the recognized stock or custom image. Losing power during an SPL write can prevent boot.
+- **SPL**: In SDCR, choose **Backup → SPL → Save backup** even if the bootloader is unrecognized. SDCR won't replace an unknown SPL or restore an unknown backup. Losing power during an SPL write can prevent boot.
 
 ## If installation stops
 
