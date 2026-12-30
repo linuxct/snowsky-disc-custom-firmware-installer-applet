@@ -13,6 +13,9 @@
 #include "nand.h"
 #include "session.h"
 #include "backup.h"
+#ifdef SDCR_BUILD
+#include "spl-read.h"
+#endif
 
 #define REQUEST STATE_DIR "/.disc-install"
 
@@ -300,6 +303,24 @@ static const char *clear_request(void) {
 }
 
 #ifdef SDCR_BUILD
+static const char *save_boot_copy(int fd, void *bytes) {
+    return write(fd, bytes, SPL_BYTES) == SPL_BYTES ? NULL : "Cannot save SPL backup";
+}
+
+const char *export_spl(char *relative) {
+    const char *err = device_lock(0);
+    if (err) return err;
+    unsigned char *bytes, sha[SHA_LEN];
+    if (install_state() != NO_REQUEST) err = "Install pending or unreadable";
+    if (!err) err = check_power();
+    if (!err) err = nand_read_spl(&bytes, installer_log());
+    if (!err && install_state() != NO_REQUEST) err = "Install pending or unreadable";
+    if (!err && hash_block(bytes, SPL_BYTES, sha)) err = "Cannot hash SPL";
+    if (!err) err = backup_save(BACKUP_SPL, ".bin", SPL_BYTES, sha, save_boot_copy, bytes, relative);
+    device_unlock();
+    return err;
+}
+
 /* MainOS holds the lock. Never turn a standalone boot into an automatic
  * install, or replace Recovery while it may be the only bootable slot. */
 static const char *require_idle(struct nand *ota) {

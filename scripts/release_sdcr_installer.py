@@ -25,6 +25,11 @@ RESCUE = 'sdcr-rescue.zip'
 RESCUE_FILES = (RESCUE, RESCUE + '.sha256')
 APP = 'disc-custom-firmware-installer'
 OUTPUT = Path('.build')
+# v0.2.1 predates per-kernel lists. Its reviewed 2.73 kernels covered the
+# full profile table. Bind that exception to the published asset manifest.
+LEGACY_REV = '3913a01f0a2bfc72b79fdacbf9813fe15913a562'
+LEGACY_SUMS = '49c7bb1d9c145a63657a0cfb8a357d21ecdce7fb3d3120e75a316537755faeec'
+KERNEL_LISTS = ('RECOVERY_NAND_IDS', 'MAIN_NAND_IDS')
 
 
 def digest(path):
@@ -96,6 +101,11 @@ def verify_assets(directory, revision, github=None, *, rescue=False):
         raise ValueError('SDCR build metadata does not match the selected commit')
     if not re.fullmatch('[0-9a-f]{64}', info.get('NAND_PROFILES_SHA256', '')):
         raise ValueError('Missing SDCR NAND profiles')
+    if revision != LEGACY_REV or hashes['SHA256SUMS'] != LEGACY_SUMS:
+        for key in KERNEL_LISTS:
+            ids = info.get(key, '').split(',')
+            if len(set(ids)) != len(ids) or not all(re.fullmatch('[0-9a-f]{4}', chip) for chip in ids):
+                raise ValueError(f'Invalid SDCR {key}')
     if not re.fullmatch(r'[0-9]+\.[0-9]{2}', info['FIRMWARE_TAG']):
         raise ValueError('Invalid SDCR firmware version')
     if not 0 < (directory / IMAGE).stat().st_size <= 24 << 20:
@@ -120,9 +130,20 @@ def verify_assets(directory, revision, github=None, *, rescue=False):
     return info, hashes
 
 
-def recovery_header(directory, revision):
+def recovery_header(directory, revision, profiles):
     info, hashes = verify_assets(directory, revision)
-    return (f'#define PACKAGED_RECOVERY_SHA "{hashes[IMAGE]}"\n'
+    if digest(profiles) != info['NAND_PROFILES_SHA256']:
+        raise ValueError('SDCR source does not match release NAND profiles')
+    reviewed = re.findall(r'^NAND\(0x([0-9a-f]{4}),', profiles.read_text(), re.M)
+    if not reviewed or len(reviewed) != len(set(reviewed)):
+        raise ValueError('Invalid SDCR NAND profiles')
+    header = ''
+    for key in KERNEL_LISTS:
+        ids = info.get(key, ','.join(reviewed))
+        if set(ids.split(',')) - set(reviewed):
+            raise ValueError(f'Unreviewed ID in {key}')
+        header += f'#define {key} "{ids}"\n'
+    return (header + f'#define PACKAGED_RECOVERY_SHA "{hashes[IMAGE]}"\n'
             f'#define PACKAGED_RECOVERY_SIZE {(directory / IMAGE).stat().st_size}u\n'
             f'#define PACKAGED_KERNEL_SHA "{hashes[KERNEL]}"\n'
             f'#define PACKAGED_KERNEL_SIZE {(directory / KERNEL).stat().st_size}u\n'
@@ -192,7 +213,7 @@ if __name__ == '__main__':
     parser.add_argument('--header', nargs=2, metavar=('DIRECTORY', 'REVISION'))
     args = parser.parse_args()
     if args.header:
-        print(recovery_header(Path(args.header[0]), args.header[1]), end='')
+        print(recovery_header(Path(args.header[0]), args.header[1], Path('spl/nand_profiles.h')), end='')
         raise SystemExit
     release, revision = resolve_source()
     tag = release['tag_name'] if release else None

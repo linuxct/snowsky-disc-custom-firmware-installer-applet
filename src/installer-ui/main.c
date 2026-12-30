@@ -9,7 +9,7 @@
 #include "storage.h"
 #include "platform.h"
 
-enum choice { FIRMWARE, SDCR_ONLY, REBOOT_SDCR, RESTORE_STOCK, ABOUT, EXIT_APP };
+enum choice { FIRMWARE, SDCR_ONLY, REBOOT_SDCR, RESTORE_STOCK, SAVE_SPL, ABOUT, EXIT_APP };
 _Static_assert(EXIT_APP < ROWS, "All installer actions must fit on the home screen");
 struct home {
     struct page page;
@@ -30,8 +30,14 @@ static struct home home_page(int authenticated, int backup) {
     add_action(&menu, SDCR_ONLY, "Install SDCR", SPL_ICON);
     if (authenticated) add_action(&menu, REBOOT_SDCR, "Reboot to recovery", REBOOT_ICON);
     if (backup) add_action(&menu, RESTORE_STOCK, "Restore stock", RESTORE_ICON);
+    add_action(&menu, SAVE_SPL, "Backup SPL", BACKUP_ICON);
     add_action(&menu, ABOUT, "About", ADVANCED_ICON);
     add_action(&menu, EXIT_APP, "Exit", BACK_ICON);
+    /* The seven-row layout uses the subtitle line for the first action. */
+    if (menu.page.count == 7) {
+        menu.page.footer = menu.page.message;
+        menu.page.message = NULL;
+    }
     return menu;
 }
 
@@ -235,6 +241,30 @@ static const char *firmware(const struct versions *now, int preview) {
     return restart_player("SDCR will install MainOS");
 }
 
+static const char *save_spl_task(void *arg) {
+    return export_spl(arg);
+}
+
+static void backup_spl(void) {
+    struct page p = approval("Backup SPL", "Save 2 MiB to SD/backup/SPL",
+                             "No changes to the player.\nUnknown SPLs can't be restored.",
+                             NULL, "Save backup");
+    if (select_page(&p, 0) != 1) return;
+    char relative[BACKUP_PATH];
+    const char *err = busy("Backing up SPL", "Reading and verifying the copy", save_spl_task, relative);
+    if (err) {
+        dlog("SPL backup stopped: %s", err);
+        notice("Backup failed", err, 1);
+        return;
+    }
+    dlog("SPL backup verified: %s", relative);
+    char files[BACKUP_PATH + 64];
+    snprintf(files, sizeof files, "%s\nKeep the SHA-256 file with it.", strrchr(relative, '/') + 1);
+    p = (struct page){.title = "SPL saved", .message = "SD/backup/SPL", .warning = files,
+                      .count = 1, .row = {"Back"}, .icon = {BACK_ICON}};
+    select_page(&p, 0);
+}
+
 static const char *recovery_task(void *arg) {
     switch (*(enum choice *)arg) {
     case SDCR_ONLY: {
@@ -302,6 +332,10 @@ static int run(const struct versions *now) {
         if (row < 0) return 1;
         enum choice action = menu.action[row];
         if (action == EXIT_APP) return 0;
+        if (action == SAVE_SPL) {
+            backup_spl();
+            continue;
+        }
         if (action == ABOUT) {
             about();
             continue;

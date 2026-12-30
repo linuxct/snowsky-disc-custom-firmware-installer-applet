@@ -13,7 +13,7 @@ ZIP := $(OUT)/$(NAME).zip
 LIB := $(APPLET)/.build/usr/lib
 TESTS := $(APPLET)/tests
 APP_CFLAGS := $(ABI) -DSDCR_BUILD -DHAVE_STDINT_H -I$(OUT) -I$(APPLET)/src -I$(APPLET)/.build \
-              $(RFLAGS) $(UIFLAGS) $(LZOFLAGS)
+              -Ispl $(RFLAGS) $(UIFLAGS) $(LZOFLAGS)
 APP_LINK := $(R)/evdev.o $(RLIBS) -pthread -Wl,--gc-sections,-rpath-link,$(LIB) \
             -L$(LIB) -l:libminizip.so.2.5 -l:libcrypto.so.1.1 -lm -ldl
 APP_INPUTS := $(addprefix $(APPLET)/,$(APP_SOURCES)) $(APP_UI)/main.c $(APP_UI)/panel.c \
@@ -33,7 +33,7 @@ endif
 $(CARD_IMAGES): $(CARD_APP)/%: $(APP_ASSETS)/% | $(CARD_APP)
 	cp $< $@
 
-$(OUT)/recovery-id.h: $(APP_RELEASE_FILES) $(APPLET)/scripts/release_sdcr_installer.py | $(OUT)
+$(OUT)/recovery-id.h: $(APP_RELEASE_FILES) spl/nand_profiles.h $(APPLET)/scripts/release_sdcr_installer.py | $(OUT)
 	python3 $(APPLET)/scripts/release_sdcr_installer.py --header $(APP_ASSETS) $(SDCR_REV) > $@
 
 $(CARD_APP)/$(NAME): $(APP_DEPS)
@@ -63,7 +63,7 @@ package-applet: $(ZIP)
 NAND_DEPS := $(TESTS)/test_nand.c $(addprefix $(APPLET)/src/,session.c nand.c device.c gpio.c squash.c) \
              $(wildcard $(APPLET)/src/*.h) recovery/boot-flag.h recovery/backup.h recovery/backup.c $(OUT)/recovery-id.h
 $(OUT)/test_nand $(OUT)/test_handoff_writer: $(OUT)/%: $(TESTS)/%.c $(NAND_DEPS) $(APP_RULES) | $(OUT)
-	$(HOSTCC) -I$(APPLET)/src -I$(OUT) $(RFLAGS) -DSDCR_BUILD -DCARD='"card"' $< recovery/backup.c \
+	$(HOSTCC) -I$(APPLET)/src -I$(OUT) -Ispl $(RFLAGS) -DSDCR_BUILD -DCARD='"card"' $< recovery/backup.c \
 		$(APPLET)/src/gpio.c $(APPLET)/src/squash.c $(HOSTLINK) -o $@
 
 $(OUT)/test_handoff_reader: $(TESTS)/test_handoff_reader.c tests/test_actions.c recovery/actions.c recovery/backup.c recovery/backup.h $(R)/inputs $(INSPECT) $(APP_RULES) | $(OUT)
@@ -72,7 +72,7 @@ $(OUT)/test_handoff_reader: $(TESTS)/test_handoff_reader.c tests/test_actions.c 
 $(OUT)/test_applet: $(TESTS)/test_applet.c $(APP_DEPS)
 	$(CC) $(APP_CFLAGS) -s $< $(filter-out $(APP_UI)/main.c,$(APP_INPUTS)) \
 		-Wl,--wrap=platform_poll,--wrap=image_check_boot,--wrap=check_sdcr,--wrap=boot_sdcr \
-		-Wl,--wrap=prepare_install,--wrap=reinstall_recovery,--wrap=restore_recovery,--wrap=reboot \
+		-Wl,--wrap=prepare_install,--wrap=reinstall_recovery,--wrap=restore_recovery,--wrap=export_spl,--wrap=reboot \
 		$(APP_LINK) -o $@
 
 # Smoke-test Recovery only when we built it ourselves. SDCR's standalone

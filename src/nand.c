@@ -15,10 +15,16 @@
 #include "nand.h"
 #ifdef SDCR_BUILD
 #include "boot-flag.h"
-#endif
-
+#include "session.h"
+#include "nand-profile.h"
+#include "spl-read.h"
+/* Serialized like the flash buffers. A probe and an exported snapshot
+ * never coexist: the latter is consumed before any other NAND operation. */
+static unsigned char boot_buffer[SPL_BYTES];
+#else
 #define PAGE_BYTES 2048u
 #define MIB (1024u * 1024u)
+#endif
 #define WRITE_ATTEMPTS 3
 
 struct target {
@@ -35,25 +41,6 @@ static const struct target targets[] = {
 #endif
 };
 
-#ifdef SDCR_BUILD
-/* /proc/mtd does not expose offsets. A name and size alone do not rule
- * out the other 8 MiB kernel, or guard against overlapping slot writes. */
-static int offset_matches(enum partition part) {
-    static const unsigned offsets[] = {
-        [PART_MAIN] = 0x00a00000, [PART_RECOVERY_KERNEL] = 0x08a00000,
-        [PART_RECOVERY] = 0x09200000, [PART_OTA] = 0x0ab00000,
-    };
-    char path[64], expected[32], value[32];
-    snprintf(path, sizeof path, "/sys/class/mtd/mtd%u/offset", targets[part].index);
-    FILE *f = fopen(path, "re");
-    if (!f) return 0;
-    snprintf(expected, sizeof expected, "%u\n", offsets[part]);
-    int match = fgets(value, sizeof value, f) && !strcmp(value, expected) &&
-                fgetc(f) == EOF && !ferror(f);
-    return !fclose(f) && match;
-}
-#endif
-
 struct nand {
     int raw, view, view_checked;
     FILE *log;
@@ -67,6 +54,7 @@ struct nand {
 _Alignas(4096) static unsigned char source[BLOCK_SIZE_BYTES];
 _Alignas(4096) static unsigned char readback[BLOCK_SIZE_BYTES];
 
+#ifndef SDCR_BUILD
 /* Require exactly one match, by both index and quoted name. */
 static int partition_matches(const struct target *t) {
     FILE *f = fopen("/proc/mtd", "re");
@@ -93,6 +81,7 @@ static int partition_matches(const struct target *t) {
     if (ferror(f)) found = 0;
     return !fclose(f) && found;
 }
+#endif
 
 /* A different block node would defeat O_EXCL's mounted-filesystem guard. */
 static int view_matches(int fd, unsigned index) {
@@ -107,17 +96,15 @@ static int view_matches(int fd, unsigned index) {
     return !fclose(f) && match;
 }
 
-static int raw_matches(int fd, const struct target *t) {
+static unsigned raw_spare(int fd, const struct target *t) {
     struct stat st;
     struct mtd_info_user info;
-    return !fstat(fd, &st) && S_ISCHR(st.st_mode) &&
-           st.st_rdev == makedev(MTD_CHAR_MAJOR, 2 * t->index) &&
-           !ioctl(fd, MEMGETINFO, &info) &&
-           info.type == MTD_NANDFLASH && (info.flags & MTD_WRITEABLE) && info.size == t->size &&
-           info.writesize == PAGE_BYTES && info.erasesize == BLOCK_SIZE_BYTES &&
-           /* FiiO's SFC driver handles ECC and plane selection. Both spare
-            * sizes occur on stock DISC parts; neither enters the payload. */
-           (info.oobsize == 64 || info.oobsize == 128);
+    if (fstat(fd, &st) || !S_ISCHR(st.st_mode) ||
+        st.st_rdev != makedev(MTD_CHAR_MAJOR, 2 * t->index) ||
+        ioctl(fd, MEMGETINFO, &info) || info.type != MTD_NANDFLASH ||
+        !(info.flags & MTD_WRITEABLE) || info.size != t->size ||
+        info.writesize != PAGE_BYTES || info.erasesize != BLOCK_SIZE_BYTES) return 0;
+    return info.oobsize;
 }
 
 static int bad_block(const struct nand *n, off_t offset) {
@@ -150,15 +137,16 @@ void nand_close(struct nand *n) {
     free(n);
 }
 
-enum access_mode { NAND_WRITE, NAND_READ, NAND_PROBE };
+enum access_mode { NAND_WRITE, NAND_READ, NAND_PROBE, NAND_EXPORT };
 
 static const char *open_target(struct nand **out, enum partition part, enum access_mode mode, FILE *log) {
     *out = NULL;
     if ((unsigned)part >= sizeof targets / sizeof targets[0]) return "Invalid NAND target";
     const struct target *t = &targets[part];
-    if (!partition_matches(t)) return "Unexpected NAND partitions";
 #ifdef SDCR_BUILD
-    if (!offset_matches(part)) return "Unexpected NAND offset";
+    if (!layout_matches()) return "Unexpected NAND partitions";
+#else
+    if (!partition_matches(t)) return "Unexpected NAND partitions";
 #endif
     /* OTA is a physical address, not a stream of good blocks. */
     unsigned total = part == PART_OTA ? 1 : t->size / BLOCK_SIZE_BYTES;
@@ -185,7 +173,23 @@ static const char *open_target(struct nand **out, enum partition part, enum acce
     snprintf(path, sizeof path, "/dev/mtd%u", t->index);
     n->raw = open(path, (mode == NAND_WRITE ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NOFOLLOW);
     err = "Wrong or inaccessible NAND device";
-    if (n->raw < 0 || !raw_matches(n->raw, t)) goto fail;
+    unsigned spare = n->raw < 0 ? 0 : raw_spare(n->raw, t);
+    if (!spare) goto fail;
+#ifdef SDCR_BUILD
+    /* Only the physical backup path can inspect an unreviewed chip. The
+     * running MainOS preflights its target separately from the SDCR pair. */
+    if (mode != NAND_EXPORT) {
+        struct disc_nand profile;
+        err = disc_nand_probe(spare, (char *)boot_buffer, sizeof boot_buffer, &profile);
+        if (!err) err = disc_kernel_check(&profile, part == PART_MAIN ? MAIN_NAND_IDS : RECOVERY_NAND_IDS);
+        if (err) {
+            if (log) fprintf(log, "NAND mtd%u: %s\n", t->index, err);
+            goto fail;
+        }
+    }
+#else
+    if (spare != 64 && spare != 128) goto fail;
+#endif
     struct mtd_ecc_stats stats;
     err = "Cannot check NAND ECC";
     if (ioctl(n->raw, ECCGETSTATS, &stats)) goto fail;
@@ -205,6 +209,26 @@ const char *nand_open(struct nand **out, enum partition part, FILE *log) {
 #ifdef SDCR_BUILD
 const char *nand_open_readonly(struct nand **out, enum partition part, FILE *log) {
     return open_target(out, part, NAND_READ, log);
+}
+
+/* Use the physical flag only to rule out a pending Recovery boot. Neither
+ * it nor mtd0 is opened for writing, even if the driver permits writes. */
+const char *nand_read_spl(unsigned char **bytes, FILE *log) {
+    struct nand *ota;
+    const char *err = open_target(&ota, PART_OTA, NAND_EXPORT, log);
+    if (err) return err;
+    err = nand_require_main(ota);
+    if (!err) {
+        int fd = open("/dev/mtd0", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        unsigned spare;
+        err = fd < 0 ? "Cannot open boot device" : boot_node(fd, &spare);
+        if (!err) err = read_physical_boot(fd, boot_buffer);
+        if (fd >= 0 && close(fd) && !err) err = "Cannot close boot device";
+    }
+    if (!err) err = nand_require_main(ota);
+    nand_close(ota);
+    if (!err) *bytes = boot_buffer;
+    return err;
 }
 #endif
 

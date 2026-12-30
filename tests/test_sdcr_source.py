@@ -4,7 +4,8 @@ import tempfile
 import unittest
 from zipfile import ZipFile
 from scripts.release_sdcr_installer import (
-    IMAGE, INFO, KERNEL, PATCH, REPO, RESCUE, STOCK_KERNEL, digest, resolve_source, verify_assets,
+    IMAGE, INFO, KERNEL, LEGACY_REV, PATCH, REPO, RESCUE, STOCK_KERNEL, digest, recovery_header,
+    resolve_source, verify_assets,
 )
 
 
@@ -57,6 +58,7 @@ class RecoveryPair(unittest.TestCase):
         info = {
             'SOURCE_COMMIT': self.revision, 'FIRMWARE_TAG': '2.73',
             'NAND_PROFILES_SHA256': 'd' * 64,
+            'RECOVERY_NAND_IDS': '0b12,e5b2', 'MAIN_NAND_IDS': '0b12',
             'STOCK_RECOVERY_SHA256': 'c' * 64, 'STOCK_RECOVERY_SIZE': 12345,
             'SDCR_KERNEL_SHA256': digest(self.directory / KERNEL),
             'RECOVERY_KERNEL_SHA256': digest(self.directory / STOCK_KERNEL),
@@ -68,6 +70,29 @@ class RecoveryPair(unittest.TestCase):
         sums = ''.join(f'{digest(self.directory / name)}  {name}\n' for name in names)
         (self.directory / 'SHA256SUMS').write_text(sums)
         return {name: 'sha256:' + digest(self.directory / name) for name in (*names, 'SHA256SUMS')}
+
+    def test_kernel_lists_are_bound_to_the_checked_out_profiles(self):
+        table = self.directory / 'nand_profiles.h'
+        table.write_text('NAND(0x0b12, 128, 8, 4, 0x8000, 2, 0)\n'
+                         'NAND(0xe5b2, 128, 8, 3, 0x00d4, 2, 0)\n')
+        self.metadata(NAND_PROFILES_SHA256=digest(table))
+        header = recovery_header(self.directory, self.revision, table)
+        self.assertIn('#define RECOVERY_NAND_IDS "0b12,e5b2"', header)
+        self.assertIn('#define MAIN_NAND_IDS "0b12"', header)
+        self.metadata(NAND_PROFILES_SHA256=digest(table), MAIN_NAND_IDS='0b12,ffff')
+        with self.assertRaisesRegex(ValueError, 'Unreviewed ID'):
+            recovery_header(self.directory, self.revision, table)
+        table.write_text(table.read_text() + 'NAND(0xffff, 128, 8, 4, 0x8000, 2, 0)\n')
+        with self.assertRaisesRegex(ValueError, 'source does not match'):
+            recovery_header(self.directory, self.revision, table)
+
+    def test_malformed_kernel_lists_and_forged_legacy_release(self):
+        for key in ('MAIN_NAND_IDS', 'RECOVERY_NAND_IDS'):
+            for ids in ('', '0b12,0b12', '0B12', '0b12,', '0b12"'):
+                with self.subTest(key=key, ids=ids):
+                    self.metadata(SOURCE_COMMIT=LEGACY_REV, **{key: ids})
+                    with self.assertRaisesRegex(ValueError, key):
+                        verify_assets(self.directory, LEGACY_REV)
 
     def test_release_binds_both_kernel_roles(self):
         github = self.metadata()

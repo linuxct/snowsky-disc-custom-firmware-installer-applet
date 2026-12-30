@@ -43,6 +43,8 @@ int stock_backup_available(void);
  * Only boot_sdcr changes the selector. The caller handles reboot on success. */
 const char *check_sdcr(void);
 const char *boot_sdcr(void);
+/* Provide BACKUP_PATH bytes for the verified SD-relative filename. */
+const char *export_spl(char *relative);
 #endif
 enum install_state install_state(void);
 const char *cancel_install(void);

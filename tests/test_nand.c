@@ -17,6 +17,21 @@
 #include <unistd.h>
 #include "../src/image.h"
 #include "../src/nand.h"
+#define CARD "card"
+#define STATE_DIR "data"
+#include "../src/session.h"
+
+#ifdef SDCR_BUILD
+#include <sys/klog.h>
+static int sim_klogctl(int, char *, int);
+#define klogctl sim_klogctl
+/* Give the two target kernels independently selectable coverage. */
+#undef RECOVERY_NAND_IDS
+#undef MAIN_NAND_IDS
+static const char *recovery_ids = "0b12,0bf2", *main_ids = "0b12,0bf2";
+#define RECOVERY_NAND_IDS recovery_ids
+#define MAIN_NAND_IDS main_ids
+#endif
 
 /* Substitute only the device/file boundary. No path in the NAND implementation
  * reaches a host device, even when the tests run as root. */
@@ -45,14 +60,19 @@ static ssize_t sim_write(int, const void *, size_t);
 #undef pread
 #undef pwrite
 #undef write
+#undef klogctl
 
 #define B BLOCK_SIZE_BYTES
 #define IMAGE_BYTES (2 * B + 17)
 #define TABLE "dev:    size   erasesize  name\n" \
+              "mtd0: 00200000 00020000 \"uboot\"\n" \
+              "mtd1: 00800000 00020000 \"kernel\"\n" \
               "mtd2: 08000000 00020000 \"rootfs\"\n" \
               "mtd3: 00800000 00020000 \"kernel2\"\n" \
               "mtd4: 01900000 00020000 \"rootfs2\"\n" \
-              "mtd5: 00100000 00020000 \"ota\"\n"
+              "mtd5: 00100000 00020000 \"ota\"\n" \
+              "mtd6: 00100000 00020000 \"mac\"\n" \
+              "mtd7: 05300000 00020000 \"userdata\"\n"
 
 /* Full-size bad-block tables; only the first few blocks need backing data. */
 enum fault {
@@ -61,7 +81,9 @@ enum fault {
     FAILED_READ, FAILED_VERIFY, VERIFY_ECC_ONCE, LOST_STATS, BAD_ON_ERASE, BAD_ON_READBACK,
     ERASE_ERROR, SHORT_ONCE, SHORT_PROGRAM, CORRUPT_PROGRAM, LOGICAL_SWAP,
     LOGICAL_DAMAGE, DAMAGE_AFTER_WRITE, LOGICAL_SHORT, LOGICAL_ECC, MAP_CHANGED, OUTPUT_FULL,
-    MEDIA_DAMAGE, DIAGNOSTIC_ECC, DIRECT_UNAVAILABLE, WRONG_KERNEL_OFFSET, POWER_AFTER_ROOT
+    MEDIA_DAMAGE, DIAGNOSTIC_ECC, DIRECT_UNAVAILABLE, WRONG_KERNEL_OFFSET, POWER_AFTER_ROOT,
+    BOOT_BAD, BOOT_MARKER, BOOT_SHORT, BOOT_CORRECTED, BOOT_FAILED, BOOT_NODE, BOOT_SIZE,
+    BOOT_STATS, BOOT_OOB_ERROR, BOOT_INITIAL_ECC, OTA_DURING_READ
 };
 
 static struct disk {
@@ -75,6 +97,55 @@ static enum fault fault;
 static unsigned affected;
 static unsigned spare_bytes = 64;
 static int fault_kernel;
+
+#ifdef SDCR_BUILD
+#define PROBE_LINE(m, d) "<6>[ 0.1] " DISC_PROBE_PREFIX " = 0x" m ", id_device = 0x" d "\n"
+static const char *probe_log, *strength;
+static int exporting, boot_fd;
+static unsigned boot_opens, boot_reads, markers, probe_calls;
+
+static int sim_klogctl(int op, char *buf, int size) {
+    assert(op == 3 && !exporting);
+    ++probe_calls;
+    const char *line = probe_log ? probe_log :
+        spare_bytes == 128 ? PROBE_LINE("0b", "12") : PROBE_LINE("0b", "f2");
+    if (!*line) return -1;
+    assert((size_t)size > strlen(line));
+    memcpy(buf, line, strlen(line));
+    return strlen(line);
+}
+
+static int boot_ioctl(unsigned long op, void *arg) {
+    assert(exporting && boot_fd);
+    switch (op) {
+    case MEMGETINFO:
+        *(struct mtd_info_user *)arg = (struct mtd_info_user){
+            .type = MTD_NANDFLASH, .flags = MTD_CAP_NANDFLASH,
+            .size = fault == BOOT_SIZE ? B : SPL_BYTES, .writesize = PAGE_BYTES,
+            .erasesize = B, .oobsize = spare_bytes
+        };
+        return 0;
+    case MEMGETBADBLOCK:
+        assert(*(off_t *)arg == (off_t)boot_reads * B);
+        return fault == BOOT_BAD && boot_reads == 15;
+    case MEMREADOOB64: {
+        struct mtd_oob_buf64 *oob = arg;
+        assert(oob->start == boot_reads * B + (markers % 2) * PAGE_BYTES && oob->length == 1);
+        ++markers;
+        if (fault == BOOT_OOB_ERROR) return -1;
+        *(unsigned char *)(uintptr_t)oob->usr_ptr = fault == BOOT_MARKER && markers == 32 ? 0 : 0xff;
+        return 0;
+    }
+    case ECCGETSTATS:
+        *(struct mtd_ecc_stats *)arg = (struct mtd_ecc_stats){
+            .corrected = fault == BOOT_INITIAL_ECC || (boot_reads && fault == BOOT_CORRECTED),
+            .failed = boot_reads && fault == BOOT_FAILED
+        };
+        return fault == BOOT_STATS ? -1 : 0;
+    default: abort();
+    }
+}
+#endif
 
 static struct disk *disk_for(int fd) {
     if (fd == 3 || fd == 13) return &kernel;
@@ -99,7 +170,10 @@ static void reset(void) {
     memset(&kernel, 0, sizeof kernel);
     fault_kernel = 0;
 #ifdef SDCR_BUILD
+    assert(!boot_fd && !exporting);
     memcpy(ota.data[0], "ota:kernel ", 11);
+    probe_log = strength = NULL;
+    boot_opens = probe_calls = 0;
 #endif
     fault = OK;
     affected = 1;
@@ -112,6 +186,14 @@ static FILE *sim_fopen(const char *path, const char *mode) {
     assert(mode[0] == 'r');
     const char *text;
     if (!strcmp(path, "/proc/mtd")) text = table;
+#ifdef SDCR_BUILD
+    else if (!strcmp(path, "/sys/class/mtd/mtd0/ecc_strength"))
+        text = strength ? strength : spare_bytes == 128 ? "7\n" : "3\n";
+    else if (!strcmp(path, "/sys/class/mtd/mtd0/offset")) text = "0\n";
+    else if (!strcmp(path, "/sys/class/mtd/mtd1/offset")) text = "2097152\n";
+    else if (!strcmp(path, "/sys/class/mtd/mtd6/offset")) text = "180355072\n";
+    else if (!strcmp(path, "/sys/class/mtd/mtd7/offset")) text = "181403648\n";
+#endif
     else if (!strcmp(path, "/sys/block/mtdblock_bbt_ro2/dev")) text = "240:2\n";
     else if (!strcmp(path, "/sys/block/mtdblock_bbt_ro3/dev")) text = "240:3\n";
     else if (!strcmp(path, "/sys/class/mtd/mtd2/offset")) text = "10485760\n";
@@ -126,6 +208,18 @@ static FILE *sim_fopen(const char *path, const char *mode) {
 
 /* Raw handles use the MTD index; boot-view handles use index + 10. */
 static int sim_open(const char *path, int flags) {
+#ifdef SDCR_BUILD
+    if (exporting) {
+        assert((flags & O_ACCMODE) == O_RDONLY && (flags & O_NOFOLLOW) && (flags & O_CLOEXEC));
+        if (!strcmp(path, "/dev/mtd0")) {
+            assert(!boot_fd && ota.raw_open && !ota.writable);
+            ++boot_opens;
+            boot_reads = markers = 0;
+            return boot_fd = 90;
+        }
+        assert(!strcmp(path, "/dev/mtd5"));
+    }
+#endif
     unsigned i;
     if (sscanf(path, "/dev/mtdblock_bbt_ro%u", &i) == 1) {
         struct disk *d = disk_for(i);
@@ -148,6 +242,9 @@ static int sim_open(const char *path, int flags) {
 }
 
 static int sim_close(int fd) {
+#ifdef SDCR_BUILD
+    if (fd == boot_fd) { boot_fd = 0; return 0; }
+#endif
     struct disk *d = disk_for(fd);
     if (fd == d->view_open) d->view_open = d->cached = 0;
     else if (fd == d->raw_open) d->raw_open = 0;
@@ -156,6 +253,13 @@ static int sim_close(int fd) {
 }
 
 static int sim_fstat(int fd, struct stat *st) {
+#ifdef SDCR_BUILD
+    if (fd == boot_fd) {
+        st->st_mode = S_IFCHR;
+        st->st_rdev = makedev(90, fault == BOOT_NODE ? 2 : 0);
+        return 0;
+    }
+#endif
     if (fd == disk_for(fd)->view_open) {
         st->st_mode = S_IFBLK;
         st->st_rdev = makedev(240, fault == WRONG_VIEW ? 0 : fd - 10);
@@ -167,6 +271,9 @@ static int sim_fstat(int fd, struct stat *st) {
 }
 
 static int sim_ioctl(int fd, unsigned long op, void *arg) {
+#ifdef SDCR_BUILD
+    if (fd == boot_fd) return boot_ioctl(op, arg);
+#endif
     struct disk *d = disk_for(fd);
     if (op == BLKFLSBUF) {
         assert(fd == d->view_open && !probe);
@@ -227,6 +334,15 @@ static ssize_t sim_pwrite(int fd, const void *buf, size_t len, off_t pos) {
 }
 
 static ssize_t sim_pread(int fd, void *buf, size_t len, off_t pos) {
+#ifdef SDCR_BUILD
+    if (fd == boot_fd) {
+        assert(exporting && len == B && pos == (off_t)boot_reads * B);
+        assert(markers == (boot_reads + 1) * 2);
+        memset(buf, 0x40 + boot_reads++, len);
+        if (fault == OTA_DURING_READ) memcpy(ota.data[0], "ota:kernel2", 11);
+        return fault == BOOT_SHORT && boot_reads == 16 ? len - 1 : len;
+    }
+#endif
     struct disk *d = disk_for(fd);
     unsigned b = pos / B;
     assert(!probe && pos % B == 0 && len == (fd == 5 ? 2048 : B));
@@ -525,9 +641,6 @@ static void test_flag(void) {
 
 /* Exercise the complete two-boot handoff with real files and the NAND above.
  * Model the board's sysfs and kernel mounts, never open a host device. */
-#define CARD "card"
-#define STATE_DIR "data"
-#include "../src/session.h"
 
 static const char *battery = "78\n";
 static const char *cmdline = "init=/linuxrc root=/dev/mtdblock_bbt_ro2 ro\n";
@@ -1087,6 +1200,114 @@ static void test_flash_logs(const char *path, const struct image *payload) {
 }
 
 #ifdef SDCR_BUILD
+static const char *run_export(char relative[BACKUP_PATH]) {
+    exporting = 1;
+    const char *err = export_spl(relative);
+    exporting = 0;
+    assert(!boot_fd && !ota.raw_open);
+    return err;
+}
+
+static void test_spl_export(void) {
+    char first[BACKUP_PATH], second[BACKUP_PATH];
+    reset();
+    assert(!device_lock(0) && run_export(first));
+    device_unlock();
+    cmdline = "root=/dev/mtdblock_bbt_ro4";
+    assert(run_export(first));
+    cmdline = "root=/dev/mtdblock_bbt_ro2";
+    battery = "40\n";
+    assert(run_export(first));
+    battery = "78\n";
+    ota.bad[0] = 1;
+    assert(run_export(first));
+    ota.bad[0] = 0;
+    table = TABLE "mtd8: 00200000 00020000 \"uboot\"\n";
+    assert(run_export(first));
+    table = TABLE;
+    fault = WRONG_KERNEL_OFFSET;
+    assert(run_export(first) && !boot_opens);
+    const enum fault failures[] = {BOOT_NODE, BOOT_SIZE, BOOT_BAD, BOOT_MARKER, BOOT_OOB_ERROR,
+        BOOT_STATS, BOOT_INITIAL_ECC, BOOT_CORRECTED, BOOT_FAILED, BOOT_SHORT, OTA_DURING_READ};
+    for (unsigned i = 0; i < sizeof failures / sizeof *failures; ++i) {
+        fault = failures[i];
+        assert(run_export(first) && boot_opens == i + 1);
+        assert(access(CARD "/backup", F_OK) && errno == ENOENT);
+    }
+    reset();
+    /* No SDCR files, no usable NAND profile and a non-erased, unrecognized
+     * SPL tail: still preserve every physical byte, but never offer a flash. */
+    assert(access(RECOVERY_KERNEL_IMG, F_OK) && access(RECOVERY_IMG, F_OK));
+    factory_flag();
+    probe_log = PROBE_LINE("ad", "ff");
+    spare_bytes = 96;
+    strength = "?\n";
+    assert(!symlink("../data", CARD "/backup") && run_export(first));
+    assert(!unlink(CARD "/backup"));
+    assert(!run_export(first) && !run_export(second) && strcmp(first, second));
+    assert(boot_reads == 16 && markers == 32 && !probe_calls);
+    assert(!ota.writable && !ota.programs[0] && !memcmp(ota.data[0], "ota:backup ", 11));
+    assert(install_state() == NO_REQUEST && !stock_backup_available());
+    for (int i = 0; i < 2; ++i) {
+        const char *relative = i ? second : first;
+        assert(!strncmp(relative, "backup/SPL/", 11) && backup_timestamp(relative + 11));
+        assert(!strcmp(relative + 31, ".bin"));
+        struct image copy;
+        assert(!backup_open(&copy, BACKUP_SPL, relative) && copy.file_size == SPL_BYTES);
+        for (unsigned block = 0; block < 16; ++block) {
+            assert(!image_read_block(&copy, block, output));
+            for (unsigned j = 0; j < B; ++j) assert(output[j] == 0x40 + block);
+        }
+        assert(!close(copy.fd));
+        char file[SAVED_PATH], sidecar[SAVED_PATH + sizeof BACKUP_SUFFIX];
+        snprintf(file, sizeof file, CARD "/%s", relative);
+        snprintf(sidecar, sizeof sidecar, "%s" BACKUP_SUFFIX, file);
+        assert(!unlink(sidecar) && backup_open(&copy, BACKUP_SPL, relative));
+        assert(!unlink(file));
+    }
+    assert(!rmdir(CARD "/backup/SPL") && !rmdir(CARD "/backup"));
+    spare_bytes = 128;
+}
+
+static void test_kernel_coverage(const char *path, const struct image *payload) {
+    reset();
+    const char *invalid[] = {
+        PROBE_LINE("ad", "ff"), PROBE_LINE("0b", "12") PROBE_LINE("e5", "b2"),
+        "<6>" DISC_PROBE_PREFIX " = 0x0b, id_device = 0x12", PROBE_LINE("0b", "f2")
+    };
+    for (unsigned i = 0; i < sizeof invalid / sizeof *invalid; ++i) {
+        probe_log = invalid[i];
+        assert(reinstall_recovery(payload) && prepare_install(path, payload, payload) && boot_sdcr());
+    }
+    probe_log = PROBE_LINE("0b", "12");
+    strength = "3\n";
+    assert(reinstall_recovery(payload) && prepare_install(path, payload, payload));
+    strength = "7\n";
+    recovery_ids = "0bf2";
+    assert(reinstall_recovery(payload) && prepare_install(path, payload, payload) && restore_recovery());
+    recovery_ids = "0b12";
+    main_ids = "0bf2";
+    assert(prepare_install(path, payload, payload));
+    assert(!root.erases[0] && !kernel.erases[0] && !ota.erases[0] && install_state() == NO_REQUEST);
+    /* A kernel that only supports Recovery is sufficient for SDCR alone.
+     * Neither a valid SPL nor access to /dev/mtd0 is required. */
+    assert(!reinstall_recovery(payload) && !check_sdcr() && !boot_opens);
+    probe_log = "";
+    assert(check_sdcr() && boot_sdcr() && !ota.erases[0]);
+    /* With no probe, require *all* geometrically matching profiles. */
+    char covered[5 * DISC_PROFILE_COUNT];
+    unsigned used = 0;
+    for (unsigned i = 0; i < DISC_PROFILE_COUNT; ++i) {
+        const struct disc_profile *candidate = &disc_profiles[i];
+        if (candidate->spare == 128 && candidate->ecc_max == 8)
+            used += snprintf(covered + used, sizeof covered - used, "%s%04x",
+                             used ? "," : "", candidate->id);
+    }
+    recovery_ids = covered;
+    assert(!check_sdcr());
+    recovery_ids = main_ids = "0b12,0bf2";
+}
+
 static void test_sdcr_boot(const struct image *payload) {
     reset();
     root.bad[0] = 1;
@@ -1174,6 +1395,8 @@ static void test_sdcr_guards(const char *path, const struct image *payload) {
         }
         assert(check_sdcr() && boot_sdcr());
         assert(reinstall_recovery(payload) && prepare_install(path, payload, payload));
+        char relative[BACKUP_PATH];
+        assert(run_export(relative) && !boot_opens);
         assert(restore_recovery() && install_state() == states[i]);
         assert(!root.logical_reads && !kernel.logical_reads && !root.erases[0] && !ota.erases[0]);
         assert(!clear_request());
@@ -1185,6 +1408,8 @@ static void test_sdcr_guards(const char *path, const struct image *payload) {
         if (!strcmp(invalid[i], "ota:backup")) ota.data[0][255] = 0;
         assert(check_sdcr() && boot_sdcr());
         assert(reinstall_recovery(payload) && prepare_install(path, payload, payload));
+        char relative[BACKUP_PATH];
+        assert(run_export(relative) && !boot_opens);
         assert(restore_recovery() && install_state() == NO_REQUEST);
         assert(!root.logical_reads && !kernel.logical_reads && !root.erases[0] && !ota.erases[0]);
     }
@@ -1294,6 +1519,7 @@ static void test_transaction(void) {
     sha_text(img.sha, expected);
     test_checksums(path, &payload);
 #ifdef SDCR_BUILD
+    test_spl_export();
     package_fixture(&payload);
     test_sdcr_boot(&payload);
     test_kernel_backup_failure(path, &payload);
@@ -1387,6 +1613,7 @@ static void test_transaction(void) {
 #ifdef SDCR_BUILD
     assert(restore_recovery() && install_state() == INVALID_REQUEST);
     assert(!clear_request());
+    test_kernel_coverage(path, &payload);
     test_sdcr_guards(path, &payload);
     test_sdcr_pair(path, &payload);
     reset();

@@ -11,7 +11,7 @@ Install custom firmware or [Snowsky Disc Custom Recovery (SDCR)](https://github.
 
 ## Before you start
 
-- **Player:** stock NAND layout, battery above 40% or USB power connected. The installer uses FiiO’s NAND driver for all 21 known 256 MiB variants. It never writes the SPL.
+- **Player:** stock NAND layout, battery above 40% or USB power connected. Installs require a reviewed NAND profile supported by the target kernel. The applet never writes the SPL.
 - **SD card:** leave 128 MiB free for the previous MainOS, plus 24 MiB for the original Recovery kernel and filesystem.
 - **MainOS:** a trusted, unencrypted LZO SquashFS 4.0 image for your kernel, up to 120 MiB.
 
@@ -47,7 +47,9 @@ Keep each pair together, for example `backup/MainOS/2026-12-22T09-54-00Z.squashf
 
 - **Userdata** is unencrypted and contains private files. Restoring it replaces current data. If interrupted, retry with the same backup.
 - **Recovery** in SDCR restores only the filesystem and requires running from RAM. Use the applet’s **Restore stock** for both parts.
-- **SPL**: In SDCR, choose **Backup → SPL → Save backup** even if the bootloader is unrecognized. SDCR won't replace an unknown SPL or restore an unknown backup. Losing power during an SPL write can prevent boot.
+- **SPL**: Choose **Backup SPL → Save backup** in the applet, or **Backup → SPL → Save backup** in SDCR. Neither needs a recognized chip or bootloader to save a clean 2 MiB copy. SDCR won’t replace an unknown SPL or restore an unknown backup.
+
+If your player isn't recognized, [report it to SDCR](https://github.com/linuxct/snowsky-disc-custom-recovery/issues/new) with your firmware version and the error. If you’re comfortable sharing them, attach only the `.bin` from `backup/SPL/` and its `.sha256.txt`, never userdata or a full device dump.
 
 ## If installation stops
 
@@ -73,7 +75,7 @@ Attach both logs from the card root, including failed attempts:
 
 MainOS needs executable `/linuxrc` and `/sbin/init` and readable `/etc/inittab`. For `example.squashfs`, name the checksum `example.squashfs.sha256`. Use 64 hex digits or one `sha256sum` line.
 
-Install the Ingenic MIPS toolchain, host C and OpenSSL development packages, `squashfs-tools`, `zip`, `unzip`, `curl`, CMake, fakeroot, Cairo and Python 3.11+ with PyCryptodome, FontTools and `CairoSVG==2.8.2`. Authenticate `gh`.
+Install the Ingenic MIPS toolchain, host C and OpenSSL development packages, `squashfs-tools`, `zip`, `unzip`, `curl`, CMake, fakeroot, Cairo and Python 3.11+ with PyCryptodome, FontTools, `CairoSVG==2.8.2` and `unicorn==2.1.4`. Authenticate `gh`.
 
 ```sh
 make test

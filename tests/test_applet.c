@@ -8,9 +8,12 @@
 
 static const char *keys, *selected;
 static int trusted, installs, boots, flashes, restores, reboots, lose_trust;
+static int exports;
+static const char *export_error;
 static const char *shots[] = {"home", "verified", "root", "folder", "firmware", "approve",
                               "install-sdcr", "reboot", "restore", "rejected",
-                              "about", "consent", "agree", "restore-menu"};
+                              "about", "consent", "agree", "restore-menu", "backup-spl", "spl-saved",
+                              "spl-error", "backup-menu"};
 
 static void snapshot(int id) {
     char path[96];
@@ -73,7 +76,7 @@ enum key __wrap_platform_poll(void) {
     case '!': lose_trust = 1; break;
     default:
         if (key >= '0' && key <= '9') snapshot(key - '0');
-        else { assert(key >= 'A' && key <= 'D'); snapshot(10 + key - 'A'); }
+        else { assert(key >= 'A' && key <= 'H'); snapshot(10 + key - 'A'); }
     }
     return NAV_NONE;
 }
@@ -111,6 +114,12 @@ const char *__wrap_prepare_install(const char *path, const struct image *os, con
     return "Simulated write failure";
 }
 const char *__wrap_restore_recovery(void) { ++restores; return "Backup rejected"; }
+const char *__wrap_export_spl(char *relative) {
+    ++exports;
+    if (export_error) return export_error;
+    strcpy(relative, "backup/SPL/2026-12-22T09-54-00Z.bin");
+    return NULL;
+}
 int __wrap_reboot(int how) { assert(how == RB_AUTOBOOT); ++reboots; return -1; }
 
 static void drive(const char *events) {
@@ -125,8 +134,19 @@ int main(void) {
     identity(RECOVERY_KERNEL_IMG, PACKAGED_KERNEL_SIZE, PACKAGED_KERNEL_SHA);
     assert(access("stock-recovery-kernel.bin", F_OK) && errno == ENOENT);
     held_buttons();
-    /* Without verified SDCR or a backup, two steps down opens About. */
-    drive("0ddpApup");
+    /* Even with no SDCR files on the card, Backup SPL is available.
+     * Cancel and timeout must not dispatch the worker or any install. */
+    assert(!rename(RECOVERY_IMG, "/tmp/rootfs") && !rename(RECOVERY_KERNEL_IMG, "/tmp/kernel"));
+    drive("0dddpApup");
+    drive("ddpEpup");
+    drive("ddpdtup");
+    assert(!exports);
+    export_error = "Install pending or unreadable";
+    drive("ddpdpGpup");
+    export_error = NULL;
+    drive("ddpdpFpup");
+    assert(exports == 2 && !trusted && !installs && !boots && !flashes && !restores && !reboots);
+    assert(!rename("/tmp/rootfs", RECOVERY_IMG) && !rename("/tmp/kernel", RECOVERY_KERNEL_IMG));
     drive("pBpup");   /* Cancel the recovery warning. */
     drive("pdCtup");  /* Timing out with I agree focused is still Cancel. */
     assert(!installs && !boots && !flashes && !restores && !reboots);
@@ -155,6 +175,8 @@ int main(void) {
     int fd = open(BACKUP, O_WRONLY | O_CREAT | O_EXCL, 0600);
     assert(fd >= 0 && !close(fd) && !stock_backup_available());
     assert(!rename("/tmp/backup", CARD "/backup") && stock_backup_available());
+    drive("ddddHpdp" "pup");
+    assert(exports == 3 && !restores && installs == 1 && flashes == 2 && reboots == 1);
     drive("dddDp8dp" "pup");
     assert(restores == 1 && reboots == 1);
     assert(!truncate(RECOVERY_IMG, PACKAGED_RECOVERY_SIZE - 1));

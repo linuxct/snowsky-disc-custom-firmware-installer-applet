@@ -19,6 +19,8 @@ const char *nand_open(struct nand **out, enum partition part, FILE *log);
 #ifdef SDCR_BUILD
 const char *nand_open_readonly(struct nand **out, enum partition part, FILE *log);
 const char *nand_require_main(struct nand *ota);
+/* Borrowed physical snapshot, valid until the next NAND operation. */
+const char *nand_read_spl(unsigned char **bytes, FILE *log);
 #endif
 void nand_close(struct nand *n);
 const char *nand_fits(struct nand *n, uint64_t size);
