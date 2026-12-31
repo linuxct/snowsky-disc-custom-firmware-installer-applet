@@ -133,6 +133,7 @@ jobs:
           {
             printf 'Extract `disc-custom-firmware-installer.zip` to the SD card root, replacing the whole applet folder.\n\n'
             printf 'Choose **Install firmware** to install MainOS through SDCR, or **Install SDCR** to replace Recovery only.\n\n'
+            printf 'The applet never writes the bootloader. In SDCR, **Install Custom SPL** adds the PLAY shortcut to a [supported factory SPL](https://github.com/linuxct/snowsky-disc-custom-recovery#spl-compatibility), including March 27, 2026, without upgrading it.\n\n'
             printf 'Keep `sdcr-rescue.zip` and its checksum on your computer for [emergency USB rescue](https://github.com/linuxct/snowsky-disc-custom-recovery#emergency-rescue).\n\n'
             printf -- '- Snowsky Disc Custom Recovery: `%s`\n' "$sdcr"
             printf -- '- Stock recovery version: **v%s**\n' "$RECOVERY_VERSION"

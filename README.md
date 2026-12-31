@@ -37,6 +37,8 @@ Tap **VOL+ / VOL−** for one row or hold to scroll. **PLAY** selects once per p
 
 Both install options save recognized FiiO originals before writing Recovery. Existing backups are never overwritten. If you already installed SDCR without a kernel backup, use [emergency rescue](#emergency-rescue) to return to stock.
 
+For the optional PLAY shortcut, open **Install Custom SPL** in SDCR. Installer v0.6.0 includes SDCR v0.3.0, which can patch the [December, March and July bootloaders](https://github.com/linuxct/snowsky-disc-custom-recovery#spl-compatibility) without changing their revision. Emergency rescue restores the July 2026 SPL unless you choose **Keep current SPL**.
+
 If a Recovery write stops, stay in MainOS and retry **Install SDCR** or **Restore stock** with the complete package.
 
 ## Backups
